@@ -222,7 +222,7 @@ paths:
         - in: path
           name: action
           required: true
-          schema: { type: string, enum: [start, stop, cancel, retry] }
+          schema: { type: string, enum: [start, pause, resume, freeze, stop, cancel, retry] }
       responses:
         "202": { description: Action accepted }
         "409": { $ref: "#/components/responses/Conflict" }

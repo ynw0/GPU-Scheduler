@@ -94,7 +94,7 @@ export interface HostMetricSnapshot {
   memoryTotalBytes: number
 }
 
-export type JobAction = 'start' | 'pause' | 'resume' | 'stop' | 'retry'
+export type JobAction = 'start' | 'pause' | 'resume' | 'freeze' | 'stop' | 'retry'
 
 export interface Job {
   id: string

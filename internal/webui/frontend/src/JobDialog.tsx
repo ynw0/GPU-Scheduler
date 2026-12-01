@@ -28,12 +28,13 @@ function clampPriority(user: User | undefined, priority: JobSpec['priority']): J
   return priority
 }
 
-export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentById, initialSpec, onClose }: {
+export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentById, initialSpec, onDraft, onClose }: {
   topology?: Topology
   freeCPUIds?: Set<number>
   freeGPUUUIDs?: Set<string>
   cpuPercentById?: Record<string, number>
   initialSpec?: JobSpec
+  onDraft?: (spec: JobSpec) => void
   onClose: () => void
 }) {
   const queryClient = useQueryClient()
@@ -128,6 +129,8 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
     ...(resourcePoolId ? { resourcePoolId } : {}),
     stopGraceSeconds,
   })
+
+  useEffect(() => { onDraft?.(buildSpec()) })
 
   const applySpec = (spec: JobSpec) => {
     const next = specResources(spec)

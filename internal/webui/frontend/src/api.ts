@@ -104,6 +104,11 @@ export const api = {
   markNotificationRead: (id: string) => mutate<void>(`/notifications/${id}`, 'PATCH'),
   markAllNotificationsRead: () => mutate<void>('/notifications/read-all', 'POST'),
   clearNotifications: () => mutate<void>('/notifications', 'DELETE'),
+  assistantChat: (messages: Array<{ role: 'user' | 'assistant'; content: string }>, draft?: JobSpec) =>
+    mutate<{ message: string; fill?: { spec: JobSpec; templateName?: string } }>('/assistant/chat', 'POST', { messages, draft }),
+  assistantSettings: () => request<{ baseUrl: string; apiKey: string; model: string }>('/assistant/settings'),
+  saveAssistantSettings: (value: { baseUrl: string; apiKey: string; model: string }) =>
+    mutate<{ baseUrl: string; apiKey: string; model: string }>('/assistant/settings', 'PUT', value),
   rolePermissions: () => request<RolePermissionMatrix>('/role-permissions'),
   saveRolePermissions: (roles: Record<string, string[]>) => mutate<RolePermissionMatrix>('/role-permissions', 'PUT', { roles }),
 }

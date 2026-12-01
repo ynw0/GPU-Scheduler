@@ -4,6 +4,7 @@ import { api } from './api'
 import { cpuSelectable, resourceNuma, selectedGPUNuma } from './numa'
 import { MigSettings } from './MigSettings'
 import { RolePermissions } from './RolePermissions'
+import { AssistantSettings } from './AssistantSettings'
 import { hasPerm, type ComposeSource, type Team, type User } from './types'
 
 const adminTabs = [
@@ -15,6 +16,7 @@ const adminTabs = [
   { id: 'mig', perm: 'admin.mig', label: 'MIG切分' },
   { id: 'audit', perm: 'admin.audit', label: '审计' },
   { id: 'roles', perm: 'admin.roles', label: '角色权限' },
+  { id: 'assistant', perm: 'admin.assistant', label: '助手' },
 ] as const
 
 type AdminTab = (typeof adminTabs)[number]['id']
@@ -292,6 +294,7 @@ export function AdminPage({ user }: { user: User }) {
       )}
       {tab === 'mig' && can('admin.mig') && <MigSettings canReboot={can('admin.reboot')} />}
       {tab === 'roles' && can('admin.roles') && <RolePermissions />}
+      {tab === 'assistant' && can('admin.assistant') && <AssistantSettings />}
       {tab === 'audit' && (
         <div className="full-job-table">
           {(audit.data ?? []).map((item) => (

@@ -199,6 +199,9 @@ export function HostContainersPage({
                   {canWrite && item.managedJobId && item.state === 'running' && (
                     <button className="job-op" type="button" onClick={() => onJobAction(item.managedJobId!, 'pause')}>暂停</button>
                   )}
+                  {canWrite && item.managedJobId && (item.state === 'running' || item.state === 'paused') && (
+                    <button className="job-op" type="button" onClick={() => onJobAction(item.managedJobId!, 'freeze')}>冻结</button>
+                  )}
                   {canWrite && item.managedJobId && item.state === 'paused' && (
                     <button className="job-op" type="button" onClick={() => onJobAction(item.managedJobId!, 'resume')}>继续</button>
                   )}

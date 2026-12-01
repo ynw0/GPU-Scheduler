@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -26,6 +26,7 @@ import { HostContainersPage } from './HostContainers'
 import { JobDetail } from './JobDetail'
 import { NewJobDialog } from './JobDialog'
 import { AccountMenu } from './AccountMenu'
+import { AssistantDrawer } from './Assistant'
 import { cpuPercentOf, threadTone } from './numa'
 import { hostMemoryBytes, hasAnyAdmin, hasPerm, type GPU, type Job, type JobAction, type JobSpec, type LogicalCPU, type NUMANode, type Topology } from './types'
 
@@ -47,7 +48,7 @@ function formatBytes(value = 0): string {
 
 function statusLabel(status: string): string {
   const labels: Record<string, string> = {
-    RUNNING: '运行中', PAUSED: '已暂停', QUEUED: '排队中', RESERVED: '已预约', FAILED: '失败',
+    RUNNING: '运行中', PAUSED: '已暂停', FREEZING: '冻结中', FROZEN: '已冻结', QUEUED: '排队中', RESERVED: '已预约', FAILED: '失败',
     SUCCEEDED: '已完成', CREATING: '创建中', STARTING: '启动中', STOPPING: '停止中',
     CANCELED: '已取消', DRIFTED: '漂移', ORPHANED: '孤儿', DEGRADED: '降级',
   }
@@ -61,6 +62,9 @@ export function App() {
   const [jobDraft, setJobDraft] = useState<JobSpec>()
   const [selectedJobId, setSelectedJobId] = useState<string>()
   const [notifyOpen, setNotifyOpen] = useState(false)
+  const [assistantOpen, setAssistantOpen] = useState(false)
+  const [jobToken, setJobToken] = useState(0)
+  const draftRef = useRef<JobSpec | undefined>(undefined)
   const me = useQuery({ queryKey: ['me'], queryFn: api.me, retry: false, refetchInterval: false })
   const authenticated = Boolean(me.data)
   const health = useQuery({ queryKey: ['health'], queryFn: api.health })
@@ -129,7 +133,7 @@ export function App() {
   if (me.isLoading) return <BootScreen />
   if (!me.data) return <LoginScreen />
 
-  const occupying = (jobs.data ?? []).filter((job) => job.state === 'RUNNING' || job.state === 'PAUSED')
+  const occupying = (jobs.data ?? []).filter((job) => job.state === 'RUNNING' || job.state === 'PAUSED' || job.state === 'FREEZING')
   const queued = (jobs.data ?? []).filter((job) => job.state === 'QUEUED')
   const unreadCount = (notifications.data ?? []).filter((item) => !item.readAt).length
   const isOffline = health.data?.agent === 'offline'
@@ -185,7 +189,10 @@ export function App() {
               <RefreshCw size={17} />
             </button>
             {canCreate && (
-              <button className="primary-action" onClick={() => { setJobDraft(undefined); setNewJobOpen(true) }}><Plus size={17} />新建任务</button>
+              <button className="secondary-action" onClick={() => setAssistantOpen(true)}>任务助手</button>
+            )}
+            {canCreate && (
+              <button className="primary-action" onClick={() => { setJobDraft(undefined); draftRef.current = undefined; setJobToken((value) => value + 1); setNewJobOpen(true) }}><Plus size={17} />新建任务</button>
             )}
           </div>
         </header>
@@ -250,14 +257,31 @@ export function App() {
       </main>
       {newJobOpen && (
         <NewJobDialog
+          key={jobToken}
           topology={topology.data}
           freeCPUIds={new Set(availability.data?.cpuIds ?? [])}
           freeGPUUUIDs={new Set(availability.data?.gpuUuids ?? [])}
           cpuPercentById={hostMetrics.data?.cpuPercentById}
           initialSpec={jobDraft}
-          onClose={() => { setNewJobOpen(false); setJobDraft(undefined) }}
+          onDraft={(spec) => { draftRef.current = spec }}
+          onClose={() => { setNewJobOpen(false); setJobDraft(undefined); draftRef.current = undefined }}
         />
       )}
+      <AssistantDrawer
+        open={assistantOpen && canCreate}
+        draft={() => draftRef.current}
+        onClose={() => setAssistantOpen(false)}
+        onFill={async (spec, templateName) => {
+          setJobDraft(spec)
+          draftRef.current = spec
+          setJobToken((value) => value + 1)
+          setNewJobOpen(true)
+          if (templateName && hasPerm(me.data, 'templates.write')) {
+            await api.createTemplate(templateName, spec)
+            void queryClient.invalidateQueries({ queryKey: ['templates'] })
+          }
+        }}
+      />
       {notifyOpen && (
         <aside className="notify-drawer">
           <header>
@@ -338,6 +362,10 @@ function canPauseJob(state: string): boolean {
   return state === 'RUNNING' || state === 'DEGRADED' || state === 'DRIFTED'
 }
 
+function canFreezeJob(state: string): boolean {
+  return state === 'RUNNING' || state === 'DEGRADED' || state === 'DRIFTED' || state === 'PAUSED' || state === 'FREEZING'
+}
+
 function canRetryJob(state: string): boolean {
   return state === 'FAILED' || state === 'CANCELED' || state === 'ORPHANED'
 }
@@ -347,7 +375,8 @@ function JobOps({ job, canWrite, onAction }: { job: Job; canWrite: boolean; onAc
   return (
     <span className="job-ops" onClick={(event) => event.stopPropagation()}>
       {canPauseJob(job.state) && <button className="job-op" type="button" onClick={() => onAction(job.id, 'pause')}>暂停</button>}
-      {job.state === 'PAUSED' && <button className="job-op" type="button" onClick={() => onAction(job.id, 'resume')}>继续</button>}
+      {canFreezeJob(job.state) && <button className="job-op" type="button" onClick={() => onAction(job.id, 'freeze')}>冻结</button>}
+      {(job.state === 'PAUSED' || job.state === 'FROZEN') && <button className="job-op" type="button" onClick={() => onAction(job.id, 'resume')}>继续</button>}
       <button className="job-op" type="button" onClick={() => onAction(job.id, 'stop')}>停止</button>
       {canRetryJob(job.state) && <button className="job-op" type="button" onClick={() => onAction(job.id, 'retry')}>重试</button>}
     </span>

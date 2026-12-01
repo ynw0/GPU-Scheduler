@@ -31,6 +31,8 @@ const (
 	JobStarting  JobState = "STARTING"
 	JobRunning   JobState = "RUNNING"
 	JobPaused    JobState = "PAUSED"
+	JobFreezing  JobState = "FREEZING"
+	JobFrozen    JobState = "FROZEN"
 	JobStopping  JobState = "STOPPING"
 	JobSucceeded JobState = "SUCCEEDED"
 	JobFailed    JobState = "FAILED"

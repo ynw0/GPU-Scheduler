@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
@@ -198,12 +199,18 @@ func (d *Docker) RemoveContainer(ctx context.Context, containerID string) error 
 
 func (d *Docker) Logs(ctx context.Context, containerID string, follow bool) (io.ReadCloser, error) {
 	result, err := d.client.ContainerLogs(ctx, containerID, client.ContainerLogsOptions{
-		ShowStdout: true, ShowStderr: true, Follow: follow, Tail: "200",
+		ShowStdout: true, ShowStderr: true, Follow: follow, Tail: "200", Timestamps: true,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return result, nil
+	reader, writer := io.Pipe()
+	go func() {
+		_, copyErr := stdcopy.StdCopy(writer, writer, result)
+		_ = result.Close()
+		_ = writer.CloseWithError(copyErr)
+	}()
+	return reader, nil
 }
 
 func (d *Docker) ContainersForProject(ctx context.Context, project string) (map[string]string, error) {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from './api'
 import { gpuDeviceLabel, gpuRequestLabel } from './gpuLabel'
@@ -6,7 +6,7 @@ import { hostMemoryBytes, realMemoryLimit, type Job, type JobAction, type JobSpe
 
 function statusLabel(status: string): string {
   const labels: Record<string, string> = {
-    RUNNING: '运行中', PAUSED: '已暂停', QUEUED: '排队中', RESERVED: '已预约', FAILED: '失败',
+    RUNNING: '运行中', PAUSED: '已暂停', FREEZING: '冻结中', FROZEN: '已冻结', QUEUED: '排队中', RESERVED: '已预约', FAILED: '失败',
     SUCCEEDED: '已完成', CREATING: '创建中', STARTING: '启动中', STOPPING: '停止中',
     CANCELED: '已取消', DRIFTED: '漂移', ORPHANED: '孤儿', DEGRADED: '降级',
   }
@@ -53,8 +53,8 @@ export function JobDetail({
   onAction: (name: JobAction) => void
   onClone: (spec: JobSpec) => void
 }) {
-  const [logText, setLogText] = useState('')
   const [logError, setLogError] = useState('')
+  const logRef = useRef<HTMLPreElement>(null)
   const metrics = useQuery({
     queryKey: ['job-metrics', job.id],
     queryFn: () => api.jobMetrics(job.id),
@@ -63,17 +63,22 @@ export function JobDetail({
   const latest = metrics.data?.[0]
 
   useEffect(() => {
-    setLogText('')
     setLogError('')
+    const el = logRef.current
+    if (el) el.textContent = ''
+    let got = false
     const source = new EventSource(`/api/v1/jobs/${job.id}/logs/stream`, { withCredentials: true })
     source.onmessage = (event) => {
-      setLogText((current) => {
-        const next = current ? `${current}\n${event.data}` : event.data
-        return next.length > 200_000 ? next.slice(-200_000) : next
-      })
+      const node = logRef.current
+      if (!node) return
+      got = true
+      const stick = node.scrollHeight - node.scrollTop - node.clientHeight < 48
+      node.textContent = node.textContent ? `${node.textContent}\n${event.data}` : event.data
+      if (node.textContent.length > 200_000) node.textContent = node.textContent.slice(-200_000)
+      if (stick) node.scrollTop = node.scrollHeight
     }
     source.onerror = () => {
-      setLogError((current) => current || '日志流不可用')
+      if (!got) setLogError('日志流不可用')
       source.close()
     }
     return () => source.close()
@@ -108,7 +113,7 @@ export function JobDetail({
                 {job.runtime.oomUnder ? ' · OOM' : ''}
               </p>
             )}
-            {job.lastError && ['FAILED', 'CANCELED', 'ORPHANED'].includes(job.state) && (
+            {job.lastError && ['FAILED', 'CANCELED', 'ORPHANED', 'FREEZING'].includes(job.state) && (
               <div className="plan-conflict">{job.lastError}</div>
             )}
             {(job.allocations ?? []).map((item) => (
@@ -137,16 +142,20 @@ export function JobDetail({
                 {job.spec && <button className="secondary-action" onClick={() => onClone({ ...job.spec!, name: nextCloneName(job.spec!.name || job.name) })}>再开一次</button>}
                 {job.state === 'QUEUED' && <button className="secondary-action" onClick={() => onAction('start')}>立即调度</button>}
                 {(job.state === 'RUNNING' || job.state === 'DEGRADED' || job.state === 'DRIFTED') && <button className="secondary-action" onClick={() => onAction('pause')}>暂停</button>}
-                {job.state === 'PAUSED' && <button className="secondary-action" onClick={() => onAction('resume')}>继续</button>}
+                {['RUNNING', 'DEGRADED', 'DRIFTED', 'PAUSED', 'FREEZING'].includes(job.state) && <button className="secondary-action" onClick={() => onAction('freeze')}>冻结</button>}
+                {(job.state === 'PAUSED' || job.state === 'FROZEN') && <button className="secondary-action" onClick={() => onAction('resume')}>继续</button>}
                 <button className="secondary-action" onClick={() => onAction('stop')}>停止</button>
                 {(job.state === 'FAILED' || job.state === 'CANCELED' || job.state === 'ORPHANED') && <button className="primary-action" onClick={() => onAction('retry')}>重试</button>}
               </div>
             )}
           </div>
-          <aside className="plan-column">
-            <p className="eyebrow">RUNTIME LOG</p>
-            <h3>容器日志</h3>
-            <pre className="job-log">{logText || logError || '等待日志…'}</pre>
+          <aside className="job-log-column">
+            <div className="job-log-head">
+              <p className="eyebrow">RUNTIME LOG</p>
+              <h3>容器日志</h3>
+            </div>
+            {logError && <div className="plan-conflict">{logError}</div>}
+            <pre ref={logRef} className="job-log" />
           </aside>
         </div>
       </section>

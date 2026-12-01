@@ -21,6 +21,7 @@ const (
 	PermAdminAudit     = "admin.audit"
 	PermAdminRoles     = "admin.roles"
 	PermAdminReboot    = "admin.reboot"
+	PermAdminAssistant = "admin.assistant"
 )
 
 type PermissionDef struct {
@@ -48,6 +49,7 @@ var PermissionCatalog = []PermissionDef{
 	{ID: PermAdminAudit, Group: "系统管理", Label: "审计日志"},
 	{ID: PermAdminRoles, Group: "系统管理", Label: "配置角色权限"},
 	{ID: PermAdminReboot, Group: "系统管理", Label: "重启本机"},
+	{ID: PermAdminAssistant, Group: "系统管理", Label: "配置任务助手"},
 }
 
 var AssignableRoles = []Role{RoleAdmin, RoleTeamOperator, RoleUser, RoleViewer, RoleAuditor}

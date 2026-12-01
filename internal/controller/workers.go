@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -184,7 +185,44 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 			}
 		}
 	}
+	s.finishFreezing(ctx, claims)
 	go s.restoreMIGLayouts(ctx)
+}
+
+// finishFreezing 在容器已经退出后补上释放占用，避免冻结请求中断后显卡仍被占着。
+func (s *Server) finishFreezing(ctx context.Context, claims []domain.ContainerClaim) {
+	jobs, err := s.store.ListJobsByState(ctx, domain.JobFreezing)
+	if err != nil {
+		return
+	}
+	live := map[string]struct{}{}
+	for _, claim := range claims {
+		if claim.ManagedJobID == "" {
+			continue
+		}
+		switch strings.ToLower(claim.State) {
+		case "running", "paused", "restarting", "created":
+			live[claim.ManagedJobID] = struct{}{}
+		}
+	}
+	for _, job := range jobs {
+		if _, ok := live[job.ID]; ok {
+			continue
+		}
+		if attempt, err := s.store.LatestAttempt(ctx, job.ID); err == nil {
+			_ = s.agent.RemoveAttempt(ctx, attempt.ID)
+			_ = s.store.FinishAttempt(ctx, attempt.ID, string(domain.JobFrozen), store.RuntimeFromAttempt(attempt))
+			_ = s.agent.CloseHeartbeat(ctx, attempt.ID)
+		}
+		if err := s.store.ReleaseAllocations(ctx, job.ID); err != nil {
+			continue
+		}
+		if err := s.store.TransitionJob(ctx, job.ID, domain.JobFrozen); err != nil {
+			continue
+		}
+		_ = s.store.SetJobLastError(ctx, job.ID, "")
+		_, _ = s.notifier.Publish(ctx, job.OwnerID, "info", "任务已冻结", job.Name)
+	}
 }
 
 func (s *Server) finishJob(ctx context.Context, job domain.Job, to domain.JobState, reason string) {
@@ -399,22 +437,21 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	defer reader.Close()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
 	flusher, _ := w.(http.Flusher)
-	buf := make([]byte, 4096)
-	for {
-		n, readErr := reader.Read(buf)
-		if n > 0 {
-			_, _ = w.Write([]byte("data: " + strings.ReplaceAll(string(buf[:n]), "\n", "\ndata: ") + "\n\n"))
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) && r.Context().Err() == nil {
-				s.log.Error("log stream", "error", readErr)
-			}
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.ReplaceAll(scanner.Text(), "\r", "")
+		if _, err := w.Write([]byte("data: " + line + "\n\n")); err != nil {
 			return
 		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) && r.Context().Err() == nil {
+		s.log.Error("log stream", "error", err)
 	}
 }
 

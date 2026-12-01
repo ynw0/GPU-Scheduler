@@ -14,6 +14,7 @@ type Config struct {
 	Security      Security      `toml:"security"`
 	Retention     Retention     `toml:"retention"`
 	Notifications Notifications `toml:"notifications"`
+	Assistant     Assistant     `toml:"assistant"`
 }
 
 type Controller struct {
@@ -67,6 +68,17 @@ type Webhook struct {
 	Secret  string `toml:"secret"`
 }
 
+// Assistant 是 OpenAI 兼容的对话接口。三项都空表示不启用。
+type Assistant struct {
+	BaseURL string `toml:"base_url"`
+	APIKey  string `toml:"api_key"`
+	Model   string `toml:"model"`
+}
+
+func (a Assistant) Enabled() bool {
+	return a.BaseURL != "" && a.APIKey != "" && a.Model != ""
+}
+
 func Load(path string) (Config, error) {
 	var cfg Config
 	if _, err := toml.DecodeFile(path, &cfg); err != nil {
@@ -94,6 +106,8 @@ func (c Config) Validate() error {
 		return errors.New("security.password_min_length must be at least 6")
 	case c.Retention.RawMetricDays <= 0 || c.Retention.RollupMetricDays <= 0:
 		return errors.New("retention days must be positive")
+	case (c.Assistant.BaseURL != "" || c.Assistant.APIKey != "" || c.Assistant.Model != "") && !c.Assistant.Enabled():
+		return errors.New("assistant.base_url, api_key and model must all be set")
 	}
 	return nil
 }
