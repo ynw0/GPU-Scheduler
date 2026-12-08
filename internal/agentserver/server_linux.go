@@ -6,8 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
+	"strconv"
+	"syscall"
 	"time"
 
 	"gpu-scheduler/internal/config"
@@ -15,6 +19,7 @@ import (
 	"gpu-scheduler/internal/executor"
 	"gpu-scheduler/internal/heartbeat"
 	"gpu-scheduler/internal/host"
+	"gpu-scheduler/internal/hostjob"
 	"gpu-scheduler/internal/mig"
 	"gpu-scheduler/internal/monitor"
 	"gpu-scheduler/internal/platform"
@@ -27,6 +32,7 @@ type Server struct {
 	validator  *executor.SecurityValidator
 	monitor    *monitor.LinuxCollector
 	heartbeats *heartbeat.Hub
+	stateDir   string
 	platform   platform.Runtime
 	mux        *http.ServeMux
 }
@@ -59,7 +65,7 @@ func New(ctx context.Context, cfg config.Config) (*Server, error) {
 	s := &Server{
 		discoverer: host.NewLinuxDiscoverer(), docker: docker, validator: validator,
 		compose: executor.NewCompose(docker, validator, cfg.Agent.StateDirectory, cfg.Agent.DockerSocket),
-		monitor: collector, heartbeats: heartbeat.NewHub(cfg.Agent.StateDirectory), platform: target,
+		monitor: collector, heartbeats: heartbeat.NewHub(cfg.Agent.StateDirectory), stateDir: cfg.Agent.StateDirectory, platform: target,
 		mux: http.NewServeMux(),
 	}
 	s.routes()
@@ -87,6 +93,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /internal/v1/workloads/remove", s.removeAttempt)
 	s.mux.HandleFunc("GET /internal/v1/workloads/logs", s.logs)
 	s.mux.HandleFunc("GET /internal/v1/gpu-host-processes", s.hostGPUProcesses)
+	s.mux.HandleFunc("GET /internal/v1/host-processes", s.hostProcesses)
+	s.mux.HandleFunc("POST /internal/v1/host-processes/stop", s.stopHostProcess)
+	s.mux.HandleFunc("POST /internal/v1/host-jobs/start", s.startHostJob)
+	s.mux.HandleFunc("POST /internal/v1/host-jobs/stop", s.stopHostJob)
+	s.mux.HandleFunc("POST /internal/v1/host-jobs/pause", s.pauseHostJob)
+	s.mux.HandleFunc("POST /internal/v1/host-jobs/resume", s.resumeHostJob)
+	s.mux.HandleFunc("GET /internal/v1/host-jobs/status", s.hostJobStatus)
+	s.mux.HandleFunc("GET /internal/v1/host-jobs/logs", s.hostJobLogs)
 	s.mux.HandleFunc("POST /internal/v1/containers/stop", s.stopContainer)
 	s.mux.HandleFunc("POST /internal/v1/containers/pause", s.pauseContainer)
 	s.mux.HandleFunc("POST /internal/v1/containers/unpause", s.unpauseContainer)
@@ -446,6 +460,151 @@ func (s *Server) hostGPUProcesses(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, 200, uuids)
+}
+
+func (s *Server) hostProcesses(w http.ResponseWriter, _ *http.Request) {
+	processes, err := s.monitor.HostProcesses()
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, 200, processes)
+}
+
+func (s *Server) startHostJob(w http.ResponseWriter, r *http.Request) {
+	var body executor.HostStartRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	running, err := hostjob.Start(s.stateDir, hostjob.StartRequest{
+		AttemptID: body.AttemptID, Command: body.Command, WorkingDirectory: body.WorkingDirectory,
+		Environment: body.Environment, User: body.User, CPUIds: body.Plan.CPUIds, NUMANodes: body.Plan.NUMANodes,
+		GPUUUIDs: body.Plan.GPUUUIDs, MemoryBytes: body.Plan.MemoryBytes,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, 201, executor.RuntimeRef{Kind: "host", PID: running.PID, LogPath: running.LogPath})
+}
+
+func (s *Server) stopHostJob(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		PID            int `json:"pid"`
+		TimeoutSeconds int `json:"timeoutSeconds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.PID <= 0 {
+		writeJSON(w, 400, map[string]string{"error": "pid required"})
+		return
+	}
+	if err := hostjob.Stop(s.stateDir, body.PID, body.TimeoutSeconds); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) pauseHostJob(w http.ResponseWriter, r *http.Request) {
+	s.signalHostJob(w, r, syscall.SIGSTOP)
+}
+
+func (s *Server) resumeHostJob(w http.ResponseWriter, r *http.Request) {
+	s.signalHostJob(w, r, syscall.SIGCONT)
+}
+
+func (s *Server) signalHostJob(w http.ResponseWriter, r *http.Request, signal syscall.Signal) {
+	var body struct {
+		PID int `json:"pid"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.PID <= 0 {
+		writeJSON(w, 400, map[string]string{"error": "pid required"})
+		return
+	}
+	if err := hostjob.Signal(s.stateDir, body.PID, signal); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) hostJobStatus(w http.ResponseWriter, r *http.Request) {
+	pid, err := strconv.Atoi(r.URL.Query().Get("pid"))
+	if err != nil || pid <= 0 {
+		writeJSON(w, 400, map[string]string{"error": "pid required"})
+		return
+	}
+	status, err := hostjob.Inspect(s.stateDir, pid)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, 200, status)
+}
+
+func (s *Server) hostJobLogs(w http.ResponseWriter, r *http.Request) {
+	pid, err := strconv.Atoi(r.URL.Query().Get("pid"))
+	if err != nil || pid <= 0 {
+		writeJSON(w, 400, map[string]string{"error": "pid required"})
+		return
+	}
+	reader, err := hostjob.FollowLog(r.Context(), s.stateDir, pid)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	defer reader.Close()
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := reader.Read(buf)
+		if n > 0 {
+			if _, err := w.Write(buf[:n]); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) stopHostProcess(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		PID int `json:"pid"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.PID <= 0 {
+		writeJSON(w, 400, map[string]string{"error": "pid required"})
+		return
+	}
+	if err := s.monitor.SignalHostProcess(body.PID, syscall.SIGTERM); err != nil {
+		writeError(w, err)
+		return
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", body.PID)); err != nil {
+			w.WriteHeader(204)
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if err := s.monitor.SignalHostProcess(body.PID, syscall.SIGKILL); err != nil {
+		if _, statErr := os.Stat(fmt.Sprintf("/proc/%d", body.PID)); statErr != nil {
+			w.WriteHeader(204)
+			return
+		}
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(204)
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

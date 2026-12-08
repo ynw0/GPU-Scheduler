@@ -1,5 +1,5 @@
 import type {
-  AuditEvent, Availability, ComposeSource, Health, HostContainer, HostMetricSnapshot, ImageInfo, Job, JobAction,
+  AuditEvent, Availability, ComposeSource, Health, HostContainer, HostMetricSnapshot, HostProcess, ImageInfo, Job, JobAction,
   JobMetricSnapshot, JobPlan, JobSpec, MIGLayout, Notification, Quota, ResourcePool, RolePermissionMatrix, Team, Template, Topology, User,
 } from './types'
 
@@ -83,6 +83,8 @@ export const api = {
   updateComposeSource: (id: string, value: { name: string; rootPath: string; entryFile: string; enabled: boolean }) =>
     mutate<void>(`/compose-sources/${id}`, 'PATCH', value),
   hostContainers: () => request<HostContainer[]>('/unmanaged-containers'),
+  hostProcesses: () => request<HostProcess[]>('/host-processes'),
+  stopHostProcess: (pid: number) => mutate<void>(`/host-processes/${pid}/stop`, 'POST'),
   patchHostContainer: (id: string, priority: Job['priority']) => mutate<void>(`/unmanaged-containers/${id}`, 'PATCH', { priority }),
   stopHostContainer: (id: string) => mutate<void>(`/unmanaged-containers/${id}/stop`, 'POST'),
   pauseHostContainer: (id: string) => mutate<void>(`/unmanaged-containers/${id}/pause`, 'POST'),

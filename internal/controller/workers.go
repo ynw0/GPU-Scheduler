@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -47,46 +48,219 @@ func (s *Server) dispatchQueue(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	candidates := make([]queue.Candidate, 0, len(jobs))
+	byID := make(map[string]domain.Job, len(jobs))
+	waiting := make([]queue.Waiting, 0, len(jobs))
 	for _, job := range jobs {
-		avail := availability
-		if job.Spec.ResourcePoolID != "" {
-			pool, poolErr := s.store.GetResourcePool(ctx, job.Spec.ResourcePoolID)
-			if poolErr == nil {
-				avail = scheduler.IntersectPool(avail, pool, topology.GPUs)
-			}
+		byID[job.ID] = job
+		avail, poolErr := s.availabilityForPool(ctx, job.Spec, topology, availability)
+		if poolErr != nil {
+			waiting = append(waiting, queue.Waiting{ID: job.ID, Priority: job.Priority, CreatedAt: job.CreatedAt.UnixNano()})
+			continue
 		}
-		plan := s.reservations.Preview(topology, avail, job.Spec)
-		candidates = append(candidates, queue.Candidate{Job: job, Schedulable: plan.Schedulable})
+		waiting = append(waiting, queue.Waiting{
+			ID: job.ID, Priority: job.Priority, CreatedAt: job.CreatedAt.UnixNano(),
+			Claims: gpuClaims(topology, avail, job.Spec),
+		})
 	}
-	next, ok := queue.Next(candidates)
+	chosenID, reserved, ok := queue.Pick(waiting, func(id string, held []string) bool {
+		job := byID[id]
+		avail, poolErr := s.availabilityForPool(ctx, job.Spec, topology, availability)
+		if poolErr != nil {
+			return false
+		}
+		return s.reservations.Preview(topology, withoutGPUs(avail, held), job.Spec).Schedulable
+	})
 	if !ok {
+		if s.releaseInference(ctx, jobs) {
+			return
+		}
 		s.preemptForQueuedJobs(ctx, jobs)
 		return
 	}
-	for _, candidate := range candidates {
-		if candidate.Job.Priority != next.Priority {
-			continue
-		}
-		if candidate.Job.ID == next.ID {
-			break
-		}
-		if !candidate.Schedulable {
-			_ = s.store.IncrementBypass(ctx, candidate.Job.ID)
-		}
+	next := byID[chosenID]
+	promoteAvail, poolErr := s.availabilityForPool(ctx, next.Spec, topology, availability)
+	if poolErr != nil {
+		return
 	}
-	promoteAvail := availability
-	if next.Spec.ResourcePoolID != "" {
-		if pool, poolErr := s.store.GetResourcePool(ctx, next.Spec.ResourcePoolID); poolErr == nil {
-			promoteAvail = scheduler.IntersectPool(availability, pool, topology.GPUs)
-		}
-	}
+	promoteAvail = withoutGPUs(promoteAvail, reserved)
 	result, err := s.reservations.Promote(ctx, next, topology, promoteAvail)
 	if err != nil {
 		return
 	}
 	go s.execute(context.Background(), result)
 	s.events.Publish("job", result.Job)
+}
+
+// releaseInference 在更高优先级任务排队且拿不到资源时，停掉挡住它的推理任务并释放显卡。训练不会被停。
+func (s *Server) releaseInference(ctx context.Context, queued []domain.Job) bool {
+	if len(queued) == 0 {
+		return false
+	}
+	topPriority := queued[0].Priority
+	for _, waiting := range queued {
+		if waiting.Priority != topPriority {
+			break
+		}
+		if s.releaseInferenceFor(ctx, waiting) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) releaseInferenceFor(ctx context.Context, waiting domain.Job) bool {
+	live, err := s.store.ListJobsByState(ctx, domain.JobRunning, domain.JobPaused, domain.JobDrifted, domain.JobDegraded)
+	if err != nil {
+		return false
+	}
+	var victims []domain.Job
+	skip := map[string]struct{}{}
+	for _, job := range live {
+		if !job.Spec.Releasable() || !(job.Priority > waiting.Priority) {
+			continue
+		}
+		victims = append(victims, job)
+		skip[job.ID] = struct{}{}
+	}
+	if len(victims) == 0 {
+		return false
+	}
+	topology, widened, err := s.availabilityExcluding(ctx, skip)
+	if err != nil {
+		return false
+	}
+	widened, err = s.availabilityForPool(ctx, waiting.Spec, topology, widened)
+	if err != nil {
+		return false
+	}
+	plan := s.reservations.Preview(topology, widened, waiting.Spec)
+	if !plan.Schedulable {
+		return false
+	}
+	allocations, err := s.store.ListActiveAllocations(ctx)
+	if err != nil {
+		return false
+	}
+	chosen := victims[:0]
+	chosenSkip := map[string]struct{}{}
+	for _, victim := range victims {
+		if jobBlocksPlan(allocations, victim.ID, plan) {
+			chosen = append(chosen, victim)
+			chosenSkip[victim.ID] = struct{}{}
+		}
+	}
+	if len(chosen) == 0 {
+		return false
+	}
+	narrowedTopo, narrowed, err := s.availabilityExcluding(ctx, chosenSkip)
+	if err != nil {
+		return false
+	}
+	narrowed, err = s.availabilityForPool(ctx, waiting.Spec, narrowedTopo, narrowed)
+	if err != nil {
+		return false
+	}
+	if !s.reservations.Preview(narrowedTopo, narrowed, waiting.Spec).Schedulable {
+		chosen = victims
+	}
+	reason := "已为更高优先级任务让出显卡"
+	stopped := false
+	for _, victim := range chosen {
+		if err := s.stopJob(ctx, victim, domain.JobCanceled, reason); err != nil {
+			s.log.Error("release inference", "job_id", victim.ID, "error", err)
+			continue
+		}
+		_ = s.store.InsertAudit(ctx, "", "job.release-inference", "job", victim.ID, waiting.ID)
+		s.events.Publish("job", victim.ID)
+		stopped = true
+	}
+	return stopped
+}
+
+func (s *Server) availabilityForPool(ctx context.Context, spec domain.JobSpec, topology domain.Topology, availability domain.Availability) (domain.Availability, error) {
+	if spec.ResourcePoolID == "" {
+		return availability, nil
+	}
+	pool, err := s.store.GetResourcePool(ctx, spec.ResourcePoolID)
+	if err != nil {
+		return domain.Availability{}, err
+	}
+	return scheduler.IntersectPool(availability, pool, topology.GPUs), nil
+}
+
+func jobBlocksPlan(allocations []domain.Allocation, jobID string, plan domain.JobPlan) bool {
+	gpus := map[string]struct{}{}
+	for _, id := range plan.GPUUUIDs {
+		gpus[id] = struct{}{}
+	}
+	cpus := map[string]struct{}{}
+	for _, id := range plan.CPUIds {
+		cpus[strconv.Itoa(id)] = struct{}{}
+	}
+	nodes := map[string]struct{}{}
+	for _, id := range plan.NUMANodes {
+		nodes[strconv.Itoa(id)] = struct{}{}
+	}
+	for _, allocation := range allocations {
+		if allocation.JobID != jobID {
+			continue
+		}
+		switch allocation.ResourceType {
+		case "gpu":
+			if _, ok := gpus[allocation.ResourceID]; ok {
+				return true
+			}
+		case "cpu":
+			if _, ok := cpus[allocation.ResourceID]; ok {
+				return true
+			}
+		case "memory_node":
+			if _, ok := nodes[allocation.ResourceID]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func gpuClaims(topology domain.Topology, availability domain.Availability, spec domain.JobSpec) []queue.GPUClaim {
+	requests := []domain.ResourceRequest{spec.Resources}
+	if spec.Workload.Kind == domain.WorkloadCompose {
+		requests = make([]domain.ResourceRequest, 0, len(spec.Workload.Services))
+		for _, service := range spec.Workload.Services {
+			requests = append(requests, service.Resources)
+		}
+	}
+	claims := make([]queue.GPUClaim, 0, len(requests))
+	for _, request := range requests {
+		if request.GPUCount <= 0 {
+			continue
+		}
+		claims = append(claims, queue.GPUClaim{
+			Needs:    request.GPUCount,
+			Eligible: scheduler.EligibleFreeGPUs(topology.GPUs, availability.GPUUUIDs, request),
+		})
+	}
+	return claims
+}
+
+func withoutGPUs(availability domain.Availability, reserved []string) domain.Availability {
+	if len(reserved) == 0 {
+		return availability
+	}
+	held := make(map[string]struct{}, len(reserved))
+	for _, id := range reserved {
+		held[id] = struct{}{}
+	}
+	filtered := make([]string, 0, len(availability.GPUUUIDs))
+	for _, id := range availability.GPUUUIDs {
+		if _, ok := held[id]; ok {
+			continue
+		}
+		filtered = append(filtered, id)
+	}
+	availability.GPUUUIDs = filtered
+	return availability
 }
 
 func (s *Server) reconcileLoop(ctx context.Context) {
@@ -148,6 +322,10 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 	s.preemptExternal(ctx, claims)
 	s.reconcileHeartbeats(ctx, claims, active)
 	for _, job := range active {
+		if job.Spec.Workload.Kind == domain.WorkloadHost {
+			s.reconcileHostJob(ctx, job)
+			continue
+		}
 		claimsForJob := byJob[job.ID]
 		switch job.State {
 		case domain.JobRunning:
@@ -185,44 +363,26 @@ func (s *Server) reconcileOnce(ctx context.Context) {
 			}
 		}
 	}
-	s.finishFreezing(ctx, claims)
 	go s.restoreMIGLayouts(ctx)
 }
 
-// finishFreezing 在容器已经退出后补上释放占用，避免冻结请求中断后显卡仍被占着。
-func (s *Server) finishFreezing(ctx context.Context, claims []domain.ContainerClaim) {
-	jobs, err := s.store.ListJobsByState(ctx, domain.JobFreezing)
-	if err != nil {
+func (s *Server) reconcileHostJob(ctx context.Context, job domain.Job) {
+	attempt, err := s.store.LatestAttempt(ctx, job.ID)
+	if err != nil || attempt.PID <= 0 {
+		if job.State == domain.JobRunning || job.State == domain.JobPaused {
+			s.finishJob(ctx, job, domain.JobFailed, "找不到主机进程")
+		}
 		return
 	}
-	live := map[string]struct{}{}
-	for _, claim := range claims {
-		if claim.ManagedJobID == "" {
-			continue
-		}
-		switch strings.ToLower(claim.State) {
-		case "running", "paused", "restarting", "created":
-			live[claim.ManagedJobID] = struct{}{}
-		}
+	status, err := s.agent.HostJobStatus(ctx, attempt.PID)
+	if err != nil || status.Alive || !status.Exited {
+		return
 	}
-	for _, job := range jobs {
-		if _, ok := live[job.ID]; ok {
-			continue
-		}
-		if attempt, err := s.store.LatestAttempt(ctx, job.ID); err == nil {
-			_ = s.agent.RemoveAttempt(ctx, attempt.ID)
-			_ = s.store.FinishAttempt(ctx, attempt.ID, string(domain.JobFrozen), store.RuntimeFromAttempt(attempt))
-			_ = s.agent.CloseHeartbeat(ctx, attempt.ID)
-		}
-		if err := s.store.ReleaseAllocations(ctx, job.ID); err != nil {
-			continue
-		}
-		if err := s.store.TransitionJob(ctx, job.ID, domain.JobFrozen); err != nil {
-			continue
-		}
-		_ = s.store.SetJobLastError(ctx, job.ID, "")
-		_, _ = s.notifier.Publish(ctx, job.OwnerID, "info", "任务已冻结", job.Name)
+	if status.ExitCode == 0 {
+		s.finishJob(ctx, job, domain.JobSucceeded, "")
+		return
 	}
+	s.finishJob(ctx, job, domain.JobFailed, fmt.Sprintf("主机进程已退出，退出码 %d", status.ExitCode))
 }
 
 func (s *Server) finishJob(ctx context.Context, job domain.Job, to domain.JobState, reason string) {
@@ -420,7 +580,35 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	attempt, err := s.store.LatestAttempt(r.Context(), job.ID)
-	if err != nil || len(attempt.ContainerIDs) == 0 {
+	if err != nil {
+		writeProblem(w, 409, "No runtime logs", "")
+		return
+	}
+	if attempt.Kind == "host" && attempt.PID > 0 {
+		reader, err := s.agent.HostLogs(r.Context(), attempt.PID)
+		if err != nil {
+			writeProblem(w, 503, "Logs unavailable", err.Error())
+			return
+		}
+		defer reader.Close()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		flusher, _ := w.(http.Flusher)
+		scanner := bufio.NewScanner(reader)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := strings.ReplaceAll(scanner.Text(), "\r", "")
+			if _, err := w.Write([]byte("data: " + line + "\n\n")); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		return
+	}
+	if len(attempt.ContainerIDs) == 0 {
 		writeProblem(w, 409, "No runtime logs", "")
 		return
 	}

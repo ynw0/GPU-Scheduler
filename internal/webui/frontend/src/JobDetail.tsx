@@ -6,7 +6,7 @@ import { hostMemoryBytes, realMemoryLimit, type Job, type JobAction, type JobSpe
 
 function statusLabel(status: string): string {
   const labels: Record<string, string> = {
-    RUNNING: '运行中', PAUSED: '已暂停', FREEZING: '冻结中', FROZEN: '已冻结', QUEUED: '排队中', RESERVED: '已预约', FAILED: '失败',
+    RUNNING: '运行中', PAUSED: '已暂停', QUEUED: '排队中', RESERVED: '已预约', FAILED: '失败',
     SUCCEEDED: '已完成', CREATING: '创建中', STARTING: '启动中', STOPPING: '停止中',
     CANCELED: '已取消', DRIFTED: '漂移', ORPHANED: '孤儿', DEGRADED: '降级',
   }
@@ -96,7 +96,7 @@ export function JobDetail({
         </header>
         <div className="dialog-body job-detail-body">
           <div className="form-column">
-            <p>状态 {statusLabel(job.state)} · 优先级 {job.priority}</p>
+            <p>状态 {statusLabel(job.state)} · 优先级 {job.priority} · {job.spec?.purpose === 'inference' ? '推理' : '训练'}</p>
             {job.heartbeat && (
               <p>
                 训练心跳 {job.heartbeat.phase}
@@ -113,7 +113,7 @@ export function JobDetail({
                 {job.runtime.oomUnder ? ' · OOM' : ''}
               </p>
             )}
-            {job.lastError && ['FAILED', 'CANCELED', 'ORPHANED', 'FREEZING'].includes(job.state) && (
+            {job.lastError && ['FAILED', 'CANCELED', 'ORPHANED'].includes(job.state) && (
               <div className="plan-conflict">{job.lastError}</div>
             )}
             {(job.allocations ?? []).map((item) => (
@@ -142,8 +142,7 @@ export function JobDetail({
                 {job.spec && <button className="secondary-action" onClick={() => onClone({ ...job.spec!, name: nextCloneName(job.spec!.name || job.name) })}>再开一次</button>}
                 {job.state === 'QUEUED' && <button className="secondary-action" onClick={() => onAction('start')}>立即调度</button>}
                 {(job.state === 'RUNNING' || job.state === 'DEGRADED' || job.state === 'DRIFTED') && <button className="secondary-action" onClick={() => onAction('pause')}>暂停</button>}
-                {['RUNNING', 'DEGRADED', 'DRIFTED', 'PAUSED', 'FREEZING'].includes(job.state) && <button className="secondary-action" onClick={() => onAction('freeze')}>冻结</button>}
-                {(job.state === 'PAUSED' || job.state === 'FROZEN') && <button className="secondary-action" onClick={() => onAction('resume')}>继续</button>}
+                {job.state === 'PAUSED' && <button className="secondary-action" onClick={() => onAction('resume')}>继续</button>}
                 <button className="secondary-action" onClick={() => onAction('stop')}>停止</button>
                 {(job.state === 'FAILED' || job.state === 'CANCELED' || job.state === 'ORPHANED') && <button className="primary-action" onClick={() => onAction('retry')}>重试</button>}
               </div>
@@ -169,7 +168,14 @@ function JobSpecView({ spec }: { spec: JobSpec }) {
   return (
     <div className="job-spec">
       <p className="eyebrow">LAUNCH SPEC</p>
-      <div className="plan-line"><span>类型</span><strong>{workload.kind === 'image' ? 'Image' : 'Compose'}</strong></div>
+      <div className="plan-line"><span>类型</span><strong>{workload.kind === 'image' ? 'Image' : workload.kind === 'host' ? '主机进程' : 'Compose'}</strong></div>
+      {workload.kind === 'host' && (
+        <>
+          <div className="plan-line"><span>命令</span><strong>{workload.command.join(' ')}</strong></div>
+          <div className="plan-line"><span>工作目录</span><strong>{workload.workingDirectory}</strong></div>
+          <div className="plan-line"><span>主机用户</span><strong>{workload.user}</strong></div>
+        </>
+      )}
       {spec.resourcePoolId && <div className="plan-line"><span>资源池</span><strong>{spec.resourcePoolId.slice(0, 8)}</strong></div>}
       {workload.kind === 'image' && (
         <>

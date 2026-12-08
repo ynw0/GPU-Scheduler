@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Box } from 'lucide-react'
 import { api } from './api'
-import { realMemoryLimit, type GPU, type HostContainer, type JobAction } from './types'
+import { realMemoryLimit, type GPU, type HostContainer, type HostProcess, type JobAction } from './types'
 
 function formatBytes(value = 0): string {
   if (!value) return '0 GB'
@@ -121,6 +121,27 @@ function Occupancy({ item, gpus, hostMemory }: { item: HostContainer; gpus: GPU[
   )
 }
 
+function HostProcessRow({ item, gpus, canStop, stopping, onStop }: {
+  item: HostProcess
+  gpus: GPU[]
+  canStop: boolean
+  stopping: boolean
+  onStop: () => void
+}) {
+  const memory = (item.gpus ?? []).reduce((sum, gpu) => sum + (gpu.memoryBytes || 0), 0)
+  const gpuLabel = (item.gpus ?? []).map((gpu) => gpuName(gpu.uuid, gpus)).join('、') || '—'
+  return (
+    <div className="host-row process">
+      <span className="job-name"><i />{item.command}<small>PID {item.pid}</small></span>
+      <span>{item.user || '未知'}</span>
+      <span>{item.cpuUnbounded ? '未绑定' : formatThreadIds(item.cpuIds ?? [])}</span>
+      <span>{gpuLabel}</span>
+      <span>{formatBytes(memory)}</span>
+      <span>{canStop && <button className="text-button" type="button" disabled={stopping} onClick={onStop}>停止</button>}</span>
+    </div>
+  )
+}
+
 function ContainerName({ item }: { item: HostContainer }) {
   return (
     <span className="job-name">
@@ -143,7 +164,11 @@ export function HostContainersPage({
 }) {
   const queryClient = useQueryClient()
   const items = useQuery({ queryKey: ['host-containers'], queryFn: api.hostContainers, refetchInterval: 10_000 })
-  const refresh = () => { void queryClient.invalidateQueries({ queryKey: ['host-containers'] }) }
+  const processes = useQuery({ queryKey: ['host-processes'], queryFn: api.hostProcesses, refetchInterval: 10_000 })
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ['host-containers'] })
+    void queryClient.invalidateQueries({ queryKey: ['host-processes'] })
+  }
   const patch = useMutation({
     mutationFn: ({ id, priority }: { id: string; priority: HostContainer['priority'] }) => api.patchHostContainer(id, priority),
     onSuccess: refresh,
@@ -160,11 +185,17 @@ export function HostContainersPage({
     mutationFn: (id: string) => api.unpauseHostContainer(id),
     onSuccess: refresh,
   })
+  const stopProcess = useMutation({
+    mutationFn: (pid: number) => api.stopHostProcess(pid),
+    onSuccess: refresh,
+  })
   const admin = canHostControl
   const rows = items.data ?? []
   const internal = rows.filter((item) => item.managedJobId)
   const external = rows.filter((item) => !item.managedJobId)
   const loadError = items.error instanceof Error ? items.error.message : items.isError ? '无法读取容器' : ''
+  const processRows = processes.data ?? []
+  const processError = processes.error instanceof Error ? processes.error.message : processes.isError ? '无法读取主机进程' : ''
 
   return (
     <section className="workload-page overview-enter">
@@ -198,9 +229,6 @@ export function HostContainersPage({
                 <span className="job-ops">
                   {canWrite && item.managedJobId && item.state === 'running' && (
                     <button className="job-op" type="button" onClick={() => onJobAction(item.managedJobId!, 'pause')}>暂停</button>
-                  )}
-                  {canWrite && item.managedJobId && (item.state === 'running' || item.state === 'paused') && (
-                    <button className="job-op" type="button" onClick={() => onJobAction(item.managedJobId!, 'freeze')}>冻结</button>
                   )}
                   {canWrite && item.managedJobId && item.state === 'paused' && (
                     <button className="job-op" type="button" onClick={() => onJobAction(item.managedJobId!, 'resume')}>继续</button>
@@ -262,6 +290,22 @@ export function HostContainersPage({
             )
           })}
           {!loadError && !external.length && <div className="empty-row compact"><Box size={22} /><span>没有外部容器</span></div>}
+        </div>
+      </div>
+      <div className="host-group">
+        <div className="host-group-heading">
+          <h3>主机进程</h3>
+          <span>{processRows.length} 项</span>
+        </div>
+        {processError && <div className="empty-row compact"><Box size={22} /><span>{processError}</span></div>}
+        <div className="full-job-table">
+          <div className="host-row process header">
+            <span>进程</span><span>用户</span><span>CPU</span><span>GPU</span><span>显存</span><span>操作</span>
+          </div>
+          {processRows.map((item) => (
+            <HostProcessRow key={item.pid} item={item} gpus={gpus} canStop={admin} stopping={stopProcess.isPending} onStop={() => stopProcess.mutate(item.pid)} />
+          ))}
+          {!processError && !processRows.length && <div className="empty-row compact"><Box size={22} /><span>没有直接占用 GPU 的主机进程</span></div>}
         </div>
       </div>
     </section>

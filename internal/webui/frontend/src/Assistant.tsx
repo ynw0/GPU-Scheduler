@@ -49,7 +49,7 @@ export function AssistantDrawer({
         <button className="icon-button" type="button" onClick={onClose}>×</button>
       </header>
       <div className="assistant-log">
-        {!turns.length && <p className="field-hint">描述训练任务，或粘贴 docker run。助手会按当前空闲资源推荐配置，并写入新建任务。</p>}
+        {!turns.length && <p className="field-hint">描述训练任务，粘贴 docker run，或询问谁在用显卡。助手按你的权限查看任务、日志、容器和主机进程，并在你明确要求时立即调度、暂停、继续、停止或重试。</p>}
         {turns.map((item, index) => (
           <div className={item.role === 'user' ? 'assistant-turn user' : 'assistant-turn'} key={index}>
             <strong>{item.role === 'user' ? '你' : '助手'}</strong>

@@ -21,6 +21,14 @@ const (
 	PriorityLow       Priority = "P3"
 )
 
+// JobPurpose 区分不能被抢占的训练，和可以为更高优先级任务让出显卡的推理。
+type JobPurpose string
+
+const (
+	PurposeTraining  JobPurpose = "training"
+	PurposeInference JobPurpose = "inference"
+)
+
 type JobState string
 
 const (
@@ -31,8 +39,6 @@ const (
 	JobStarting  JobState = "STARTING"
 	JobRunning   JobState = "RUNNING"
 	JobPaused    JobState = "PAUSED"
-	JobFreezing  JobState = "FREEZING"
-	JobFrozen    JobState = "FROZEN"
 	JobStopping  JobState = "STOPPING"
 	JobSucceeded JobState = "SUCCEEDED"
 	JobFailed    JobState = "FAILED"
@@ -56,6 +62,7 @@ type WorkloadKind string
 const (
 	WorkloadImage   WorkloadKind = "image"
 	WorkloadCompose WorkloadKind = "compose"
+	WorkloadHost    WorkloadKind = "host"
 )
 
 type CPUMode string
@@ -161,10 +168,16 @@ func (r ResourceRequest) EffectiveGPUKind() GPUKind {
 type JobSpec struct {
 	Name             string          `json:"name"`
 	Priority         Priority        `json:"priority"`
+	Purpose          JobPurpose      `json:"purpose,omitempty"`
 	Workload         WorkloadSpec    `json:"workload"`
 	Resources        ResourceRequest `json:"resources"`
 	ResourcePoolID   string          `json:"resourcePoolId,omitempty"`
 	StopGraceSeconds int             `json:"stopGraceSeconds"`
+}
+
+// Releasable 只有明确标成推理的任务才能被调度器停掉并释放显卡。
+func (s JobSpec) Releasable() bool {
+	return s.Purpose == PurposeInference
 }
 
 type WorkloadSpec struct {
@@ -311,6 +324,21 @@ type JobMetricSnapshot struct {
 	Containers        []ContainerMetricSnapshot `json:"containers"`
 }
 
+// HostProcess 是直接在宿主机上占用 GPU 的计算进程，不经过本调度器的容器。
+type HostProcess struct {
+	PID          int              `json:"pid"`
+	User         string           `json:"user"`
+	Command      string           `json:"command"`
+	CPUIds       []int            `json:"cpuIds"`
+	CPUUnbounded bool             `json:"cpuUnbounded"`
+	GPUs         []HostProcessGPU `json:"gpus"`
+}
+
+type HostProcessGPU struct {
+	UUID        string `json:"uuid"`
+	MemoryBytes uint64 `json:"memoryBytes"`
+}
+
 type ContainerClaim struct {
 	ContainerID        string    `json:"containerId"`
 	Name               string    `json:"name"`
@@ -373,6 +401,7 @@ type HostContainer struct {
 	OOMUnder         bool        `json:"oomUnder"`
 	ManagedJobID     string      `json:"managedJobId,omitempty"`
 	JobName          string      `json:"jobName,omitempty"`
+	OwnerName        string      `json:"ownerName,omitempty"`
 	Priority         Priority    `json:"priority"`
 	PriorityLocked   bool        `json:"priorityLocked"`
 	LastTrainingAt   *time.Time  `json:"lastTrainingAt,omitempty"`
@@ -388,6 +417,8 @@ type JobAttempt struct {
 	Kind            string            `json:"kind,omitempty"`
 	Project         string            `json:"project,omitempty"`
 	ContainerIDs    map[string]string `json:"containerIds,omitempty"`
+	PID             int               `json:"pid,omitempty"`
+	LogPath         string            `json:"logPath,omitempty"`
 	HeartbeatMisses int               `json:"heartbeatMisses,omitempty"`
 	CreatedAt       time.Time         `json:"createdAt"`
 	FinishedAt      *time.Time        `json:"finishedAt,omitempty"`

@@ -3,6 +3,7 @@ package controller
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -16,8 +17,15 @@ import (
 const assistantTools = `[
   {"type":"function","function":{"name":"list_templates","description":"列出当前用户可见的任务模板及完整 spec。判断用户需求是否已有类似模板时必须先调用。","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
   {"type":"function","function":{"name":"get_job_draft","description":"读取用户当前新建任务表单。没有打开表单时结果为空。","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
-  {"type":"function","function":{"name":"get_resource_map","description":"读取资源地图：物理整卡、MIG 实例、线程是否空闲、NUMA、镜像、资源池、Compose 来源、允许挂载根路径。手动选卡或选线程前必须调用。","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
-  {"type":"function","function":{"name":"fill_job","description":"把配置写入新建任务表单。用户确认前不会创建容器。GPU 四选一：自动整卡、手动整卡、自动 MIG、手动 MIG。CPU 二选一：完整物理核或指定线程。用户要存模板时填写 templateName。","parameters":{"type":"object","properties":{"name":{"type":"string"},"priority":{"type":"string","enum":["P0","P1","P2","P3"]},"stopGraceSeconds":{"type":"integer"},"resourcePoolId":{"type":"string"},"templateName":{"type":"string"},"workload":{"type":"object"},"resources":{"type":"object","properties":{"cpuMode":{"type":"string","enum":["auto-cores","manual-threads"]},"cpuCount":{"type":"integer"},"cpuIds":{"type":"array","items":{"type":"integer"}},"gpuMode":{"type":"string","enum":["auto","manual"]},"gpuKind":{"type":"string","enum":["whole","mig"]},"gpuCount":{"type":"integer"},"gpuUuids":{"type":"array","items":{"type":"string"}},"migProfile":{"type":"string"},"memoryGB":{"type":"number"},"numaPolicy":{"type":"string"}}}},"required":["name","workload","resources"]}}}
+  {"type":"function","function":{"name":"get_resource_map","description":"读取资源地图：物理整卡、MIG 实例、线程是否空闲、每张卡当前用户能看到的占用人、NUMA、镜像、资源池、Compose 来源、允许挂载根路径。手动选卡或选线程前必须调用。","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
+  {"type":"function","function":{"name":"list_jobs","description":"列出当前用户有权看到的调度任务，含状态、GPU、CPU。问任务状态，或要立即调度、暂停、继续、停止、重试之前必须调用。","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
+  {"type":"function","function":{"name":"read_job_logs","description":"读取当前用户有权查看的任务最近日志。用户问失败原因或训练输出时调用。","parameters":{"type":"object","properties":{"jobId":{"type":"string"}},"required":["jobId"],"additionalProperties":false}}},
+  {"type":"function","function":{"name":"list_host_processes","description":"列出不经过 Docker、正在占用 GPU 的主机进程。需要查看容器和主机进程的权限。","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
+  {"type":"function","function":{"name":"list_containers","description":"列出宿主机容器，含调度器外部的容器。需要查看容器和主机进程的权限。","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
+  {"type":"function","function":{"name":"manage_job","description":"对当前用户有权管理的任务执行立即调度、暂停、继续、停止或重试。停止会删除任务。只有用户明确要求时才调用。","parameters":{"type":"object","properties":{"jobId":{"type":"string"},"action":{"type":"string","enum":["start","pause","resume","stop","retry"]}},"required":["jobId","action"],"additionalProperties":false}}},
+  {"type":"function","function":{"name":"manage_container","description":"暂停、继续或停止一个调度器外部的容器。需要控制外部容器的权限。调度任务的容器不能用这个工具。只有用户明确要求时才调用。","parameters":{"type":"object","properties":{"containerId":{"type":"string"},"action":{"type":"string","enum":["pause","unpause","stop"]}},"required":["containerId","action"],"additionalProperties":false}}},
+  {"type":"function","function":{"name":"stop_host_process","description":"停止一个不经过 Docker、正在占用 GPU 的主机进程。需要控制主机进程的权限。只有用户明确要求停止该 pid 时才调用。","parameters":{"type":"object","properties":{"pid":{"type":"integer"}},"required":["pid"],"additionalProperties":false}}},
+  {"type":"function","function":{"name":"fill_job","description":"把配置写入新建任务表单。用户确认前不会创建。kind 可以是 image、compose、host。GPU 四选一：自动整卡、手动整卡、自动 MIG、手动 MIG。CPU 二选一：完整物理核或指定线程。用户要存模板时填写 templateName。","parameters":{"type":"object","properties":{"name":{"type":"string"},"priority":{"type":"string","enum":["P0","P1","P2","P3"]},"purpose":{"type":"string","enum":["training","inference"]},"stopGraceSeconds":{"type":"integer"},"resourcePoolId":{"type":"string"},"templateName":{"type":"string"},"workload":{"type":"object"},"resources":{"type":"object","properties":{"cpuMode":{"type":"string","enum":["auto-cores","manual-threads"]},"cpuCount":{"type":"integer"},"cpuIds":{"type":"array","items":{"type":"integer"}},"gpuMode":{"type":"string","enum":["auto","manual"]},"gpuKind":{"type":"string","enum":["whole","mig"]},"gpuCount":{"type":"integer"},"gpuUuids":{"type":"array","items":{"type":"string"}},"migProfile":{"type":"string"},"memoryGB":{"type":"number"},"numaPolicy":{"type":"string"}}}},"required":["name","workload","resources"]}}}
 ]`
 
 type assistantTurn struct {
@@ -26,13 +34,14 @@ type assistantTurn struct {
 }
 
 type fillPayload struct {
-	Name             string          `json:"name"`
-	Priority         domain.Priority `json:"priority"`
-	StopGraceSeconds int             `json:"stopGraceSeconds"`
-	ResourcePoolID   string          `json:"resourcePoolId"`
-	TemplateName     string          `json:"templateName"`
-	Workload         fillWorkload    `json:"workload"`
-	Resources        fillResources   `json:"resources"`
+	Name             string            `json:"name"`
+	Priority         domain.Priority   `json:"priority"`
+	Purpose          domain.JobPurpose `json:"purpose"`
+	StopGraceSeconds int               `json:"stopGraceSeconds"`
+	ResourcePoolID   string            `json:"resourcePoolId"`
+	TemplateName     string            `json:"templateName"`
+	Workload         fillWorkload      `json:"workload"`
+	Resources        fillResources     `json:"resources"`
 }
 
 type fillWorkload struct {
@@ -158,12 +167,44 @@ func (s *Server) runAssistantTool(r *http.Request, call assistant.ToolCall, draf
 		}
 		return string(encoded), nil
 	case "get_resource_map":
-		payload, err := s.resourceMap(r)
+		payload, err := s.resourceMap(r, identity)
 		if err != nil {
 			return err.Error(), nil
 		}
 		*sawMap = true
 		return string(payload), nil
+	case "list_jobs":
+		payload, err := s.assistantJobBriefs(r, identity)
+		if err != nil {
+			return err.Error(), nil
+		}
+		return string(payload), nil
+	case "read_job_logs":
+		return s.assistantJobLogs(r, call, identity), nil
+	case "list_containers":
+		return s.assistantContainers(r, identity), nil
+	case "manage_container":
+		return s.assistantManageContainer(r, call, identity), nil
+	case "list_host_processes":
+		if !identity.Has(domain.PermHostView) {
+			return "当前角色不能查看主机进程", nil
+		}
+		processes, err := s.agent.HostProcesses(r.Context())
+		if err != nil {
+			return err.Error(), nil
+		}
+		if processes == nil {
+			processes = []domain.HostProcess{}
+		}
+		encoded, err := json.Marshal(map[string]any{"processes": processes})
+		if err != nil {
+			return err.Error(), nil
+		}
+		return string(encoded), nil
+	case "manage_job":
+		return s.assistantManageJob(r, call, identity), nil
+	case "stop_host_process":
+		return s.assistantStopHostProcess(r, call, identity), nil
 	case "fill_job":
 		if !*sawTemplates || !*sawMap {
 			return "先调用 list_templates 判断有没有类似模板，再调用 get_resource_map，然后才能 fill_job。", nil
@@ -174,6 +215,12 @@ func (s *Server) runAssistantTool(r *http.Request, call assistant.ToolCall, draf
 		}
 		if strings.TrimSpace(payload.Name) == "" {
 			return "name 不能为空", nil
+		}
+		if payload.Purpose != "" && payload.Purpose != domain.PurposeTraining && payload.Purpose != domain.PurposeInference {
+			return "purpose 只能是 training 或 inference", nil
+		}
+		if note := payload.normalizeWorkload(); note != "" {
+			return note, nil
 		}
 		if note := payload.normalizeResources(); note != "" {
 			return note, nil
@@ -197,7 +244,7 @@ func (s *Server) runAssistantTool(r *http.Request, call assistant.ToolCall, draf
 	}
 }
 
-func (s *Server) resourceMap(r *http.Request) ([]byte, error) {
+func (s *Server) resourceMap(r *http.Request, identity auth.Identity) ([]byte, error) {
 	topology, availability, err := s.currentAvailability(r.Context())
 	if err != nil {
 		return nil, err
@@ -222,15 +269,25 @@ func (s *Server) resourceMap(r *http.Request) ([]byte, error) {
 	for _, id := range availability.CPUIds {
 		freeCPU[id] = struct{}{}
 	}
+	occupants := s.visibleGPUOccupants(r.Context(), identity)
 	gpus := make([]map[string]any, 0, len(topology.GPUs))
 	for _, gpu := range topology.GPUs {
 		_, free := freeGPU[gpu.UUID]
-		gpus = append(gpus, map[string]any{
+		held := occupants[gpu.UUID]
+		if held == nil {
+			held = []map[string]any{}
+		}
+		item := map[string]any{
 			"index": gpu.Index, "uuid": gpu.UUID, "name": gpu.Name,
 			"memoryGB": float64(gpu.MemoryBytes) / (1024 * 1024 * 1024),
 			"numa":     gpu.NUMANode, "parentUuid": gpu.ParentUUID, "profile": gpu.Profile,
 			"slot": gpuSlot(gpu.ParentUUID), "migEnabled": gpu.MigEnabled, "free": free, "healthy": gpu.Healthy,
-		})
+			"occupants": held,
+		}
+		if !free && len(held) == 0 {
+			item["occupiedByOther"] = true
+		}
+		gpus = append(gpus, item)
 	}
 	nodes := make([]map[string]any, 0, len(topology.NUMANodes))
 	for _, node := range topology.NUMANodes {
@@ -310,7 +367,7 @@ func (p fillPayload) spec() domain.JobSpec {
 		resources.MemoryBytes = uint64(p.Resources.MemoryGB * 1024 * 1024 * 1024)
 	}
 	return domain.JobSpec{
-		Name: p.Name, Priority: p.Priority, Workload: workload, Resources: resources,
+		Name: p.Name, Priority: p.Priority, Purpose: p.Purpose, Workload: workload, Resources: resources,
 		ResourcePoolID: p.ResourcePoolID, StopGraceSeconds: p.StopGraceSeconds,
 	}
 }
@@ -320,6 +377,155 @@ func gpuSlot(parent string) string {
 		return "physical"
 	}
 	return "mig"
+}
+
+func (p *fillPayload) normalizeWorkload() string {
+	kind := domain.WorkloadKind(strings.TrimSpace(p.Workload.Kind))
+	switch kind {
+	case domain.WorkloadImage, domain.WorkloadCompose, domain.WorkloadHost:
+		p.Workload.Kind = string(kind)
+	default:
+		return "workload.kind 只能是 image、compose 或 host"
+	}
+	if kind != domain.WorkloadHost {
+		return ""
+	}
+	if len(p.Workload.Command) == 0 || !strings.HasPrefix(strings.TrimSpace(p.Workload.Command[0]), "/") {
+		return "host 的 command 第一项必须是绝对路径"
+	}
+	p.Workload.Command[0] = strings.TrimSpace(p.Workload.Command[0])
+	if !strings.HasPrefix(strings.TrimSpace(p.Workload.WorkingDirectory), "/") {
+		return "host 的 workingDirectory 必须是绝对路径"
+	}
+	p.Workload.WorkingDirectory = strings.TrimSpace(p.Workload.WorkingDirectory)
+	p.Workload.User = strings.TrimSpace(p.Workload.User)
+	if p.Workload.User == "" {
+		return "host 必须给出这台机器上的 Linux 用户"
+	}
+	delete(p.Workload.Environment, "CUDA_VISIBLE_DEVICES")
+	return ""
+}
+
+func (s *Server) assistantJobBriefs(r *http.Request, identity auth.Identity) ([]byte, error) {
+	jobs, err := s.store.ListJobsVisible(r.Context(), identity.UserID, identity.TeamID, identity.Has(domain.PermJobsViewAll), identity.Has(domain.PermJobsViewTeam))
+	if err != nil {
+		return nil, err
+	}
+	allocations, err := s.store.ListActiveAllocations(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	gpuByJob := map[string][]string{}
+	cpuByJob := map[string][]int{}
+	for _, allocation := range allocations {
+		switch allocation.ResourceType {
+		case "gpu":
+			gpuByJob[allocation.JobID] = append(gpuByJob[allocation.JobID], allocation.ResourceID)
+		case "cpu":
+			id, convErr := strconv.Atoi(allocation.ResourceID)
+			if convErr == nil {
+				cpuByJob[allocation.JobID] = append(cpuByJob[allocation.JobID], id)
+			}
+		}
+	}
+	names := map[string]string{}
+	briefs := make([]map[string]any, 0, len(jobs))
+	for _, job := range jobs {
+		if len(briefs) >= 40 {
+			break
+		}
+		command := strings.Join(job.Spec.Workload.Command, " ")
+		if utf8.RuneCountInString(command) > 120 {
+			command = string([]rune(command)[:120])
+		}
+		gpus := gpuByJob[job.ID]
+		if gpus == nil {
+			gpus = []string{}
+		}
+		cpus := cpuByJob[job.ID]
+		if cpus == nil {
+			cpus = []int{}
+		}
+		briefs = append(briefs, map[string]any{
+			"id": job.ID, "name": job.Name, "state": job.State, "priority": job.Priority,
+			"owner":   s.usernameOf(r.Context(), names, job.OwnerID),
+			"purpose": job.Spec.Purpose, "releasable": job.Spec.Releasable(),
+			"kind": job.Spec.Workload.Kind, "user": job.Spec.Workload.User,
+			"image": job.Spec.Workload.Image, "command": command, "lastError": job.LastError,
+			"gpuUuids": gpus, "cpuIds": cpus,
+		})
+	}
+	return json.Marshal(map[string]any{"jobs": briefs})
+}
+
+func (s *Server) assistantManageJob(r *http.Request, call assistant.ToolCall, identity auth.Identity) string {
+	var body struct {
+		JobID  string `json:"jobId"`
+		Action string `json:"action"`
+	}
+	if err := json.Unmarshal([]byte(call.Function.Arguments), &body); err != nil {
+		return "参数不是 JSON：" + err.Error()
+	}
+	job, err := s.store.GetJob(r.Context(), strings.TrimSpace(body.JobID))
+	if err != nil {
+		return "找不到这个任务"
+	}
+	if !canManageJob(identity, job) {
+		return "当前角色不能管理这个任务"
+	}
+	var actErr error
+	switch body.Action {
+	case "start":
+		actErr = s.startJob(r.Context(), job)
+	case "pause":
+		actErr = s.pauseJob(r.Context(), job)
+	case "resume":
+		actErr = s.resumeJob(r.Context(), job)
+	case "stop":
+		actErr = s.destroyJob(r.Context(), job)
+	case "retry":
+		actErr = s.retryJob(r.Context(), job)
+	default:
+		return "action 只能是 start、pause、resume、stop 或 retry"
+	}
+	if actErr != nil {
+		return actErr.Error()
+	}
+	_ = s.store.InsertAudit(r.Context(), identity.UserID, "job."+body.Action, "job", job.ID, "assistant")
+	s.events.Publish("job", job.ID)
+	switch body.Action {
+	case "stop":
+		return "已停止并删除任务 " + job.Name
+	case "start":
+		return "已按当前权限立即调度 " + job.Name
+	case "retry":
+		return "已按当前权限把 " + job.Name + " 重新放入队列"
+	}
+	updated, err := s.store.GetJob(r.Context(), job.ID)
+	if err != nil {
+		return "已执行 " + body.Action
+	}
+	return "已执行 " + body.Action + "，当前状态 " + string(updated.State)
+}
+
+func (s *Server) assistantStopHostProcess(r *http.Request, call assistant.ToolCall, identity auth.Identity) string {
+	if !identity.Has(domain.PermHostControl) {
+		return "当前角色不能停止主机进程"
+	}
+	var body struct {
+		PID int `json:"pid"`
+	}
+	if err := json.Unmarshal([]byte(call.Function.Arguments), &body); err != nil {
+		return "参数不是 JSON：" + err.Error()
+	}
+	if body.PID <= 0 {
+		return "pid 无效"
+	}
+	if err := s.agent.StopHostProcess(r.Context(), body.PID); err != nil {
+		return err.Error()
+	}
+	_ = s.store.InsertAudit(r.Context(), identity.UserID, "host-process.stop", "process", strconv.Itoa(body.PID), "assistant")
+	return "已停止主机进程 " + strconv.Itoa(body.PID)
 }
 
 func (p *fillPayload) normalizeResources() string {

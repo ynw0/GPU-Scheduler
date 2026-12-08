@@ -94,7 +94,7 @@ export interface HostMetricSnapshot {
   memoryTotalBytes: number
 }
 
-export type JobAction = 'start' | 'pause' | 'resume' | 'freeze' | 'stop' | 'retry'
+export type JobAction = 'start' | 'pause' | 'resume' | 'stop' | 'retry'
 
 export interface Job {
   id: string
@@ -169,7 +169,8 @@ export interface ResourceRequest {
 export interface JobSpec {
   name: string
   priority: 'P0' | 'P1' | 'P2' | 'P3'
-  workload: ImageWorkload | ComposeWorkload
+  purpose?: 'training' | 'inference'
+  workload: ImageWorkload | ComposeWorkload | HostWorkload
   resources: ResourceRequest
   resourcePoolId?: string
   stopGraceSeconds: number
@@ -199,6 +200,14 @@ export interface ImageWorkload {
   shmSizeBytes?: number
   publishedPorts?: PortPublish[]
   network?: string
+}
+
+export interface HostWorkload {
+  kind: 'host'
+  command: string[]
+  workingDirectory: string
+  environment?: Record<string, string>
+  user: string
 }
 
 export interface ComposeWorkload {
@@ -294,6 +303,15 @@ export interface JobMetricSnapshot {
   }>
 }
 
+export interface HostProcess {
+  pid: number
+  user: string
+  command: string
+  cpuIds: number[]
+  cpuUnbounded: boolean
+  gpus: Array<{ uuid: string; memoryBytes: number }>
+}
+
 export interface HostContainer {
   containerId: string
   name: string
@@ -315,6 +333,7 @@ export interface HostContainer {
   oomUnder?: boolean
   managedJobId?: string
   jobName?: string
+  ownerName?: string
   priority: Job['priority']
   priorityLocked: boolean
   lastTrainingAt?: string

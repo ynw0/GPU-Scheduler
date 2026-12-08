@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,36 +13,77 @@ import (
 
 const hostSilentLimit = 2 * time.Hour
 
+func (s *Server) listHostProcesses(w http.ResponseWriter, r *http.Request) {
+	processes, err := s.agent.HostProcesses(r.Context())
+	if err != nil {
+		writeProblem(w, 503, "Host processes unavailable", err.Error())
+		return
+	}
+	writeJSON(w, 200, processes)
+}
+
+func (s *Server) stopHostProcess(w http.ResponseWriter, r *http.Request) {
+	pid, err := strconv.Atoi(r.PathValue("pid"))
+	if err != nil || pid <= 0 {
+		writeProblem(w, 400, "Invalid pid", "")
+		return
+	}
+	if err := s.agent.StopHostProcess(r.Context(), pid); err != nil {
+		writeProblem(w, 503, "Stop host process failed", err.Error())
+		return
+	}
+	_ = s.store.InsertAudit(r.Context(), identityFrom(r.Context()).UserID, "host-process.stop", "process", strconv.Itoa(pid), "")
+	w.WriteHeader(204)
+}
+
 func (s *Server) getUnmanaged(w http.ResponseWriter, r *http.Request) {
-	claims, err := s.agent.Claims(r.Context())
+	result, err := s.hostContainers(r.Context())
 	if err != nil {
 		writeProblem(w, 503, "Containers unavailable", err.Error())
 		return
 	}
-	s.syncHostContainers(r.Context(), claims)
-	records, _ := s.store.ListDiscoveredContainers(r.Context())
+	writeJSON(w, 200, result)
+}
+
+// hostContainers 汇总宿主机上的容器，供容器列表和助手共用。
+func (s *Server) hostContainers(ctx context.Context) ([]domain.HostContainer, error) {
+	claims, err := s.agent.Claims(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.syncHostContainers(ctx, claims)
+	records, _ := s.store.ListDiscoveredContainers(ctx)
 	byID := make(map[string]domain.DiscoveredContainer, len(records))
 	for _, item := range records {
 		byID[item.ContainerID] = item
 	}
-	hostMetrics, _ := s.agent.HostMetrics(r.Context())
+	hostMetrics, _ := s.agent.HostMetrics(ctx)
 	gpuByUUID := make(map[string]domain.GPUMetric, len(hostMetrics.GPUs))
 	for _, gpu := range hostMetrics.GPUs {
 		gpuByUUID[gpu.UUID] = gpu
 	}
 	now := time.Now().UTC()
 	jobs := map[string]domain.Job{}
+	owners := map[string]string{}
 	result := make([]domain.HostContainer, 0, len(claims))
 	for _, claim := range claims {
 		record := byID[claim.ContainerID]
 		if claim.ManagedJobID != "" {
 			if _, ok := jobs[claim.ManagedJobID]; !ok {
-				if found, err := s.store.GetJob(r.Context(), claim.ManagedJobID); err == nil {
+				if found, err := s.store.GetJob(ctx, claim.ManagedJobID); err == nil {
 					jobs[claim.ManagedJobID] = found
 				}
 			}
 		}
 		item := hostContainerFrom(claim, record, jobs[claim.ManagedJobID], now)
+		if ownerID := jobs[claim.ManagedJobID].OwnerID; ownerID != "" {
+			if name, ok := owners[ownerID]; ok {
+				item.OwnerName = name
+			} else if user, err := s.store.GetUser(ctx, ownerID); err == nil {
+				owners[ownerID] = user.Username
+				item.OwnerName = user.Username
+			}
+		}
 		item.MemoryUsedBytes = claim.MemoryUsedBytes
 		item.MemoryLimitBytes = claim.MemoryLimitBytes
 		if domain.MemoryLimitUnset(item.MemoryLimitBytes) {
@@ -55,7 +97,7 @@ func (s *Server) getUnmanaged(w http.ResponseWriter, r *http.Request) {
 		}
 		result = append(result, item)
 	}
-	writeJSON(w, 200, result)
+	return result, nil
 }
 
 func (s *Server) patchHostContainer(w http.ResponseWriter, r *http.Request) {

@@ -50,7 +50,11 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
   })
   const platform = useQuery({ queryKey: ['platform'], queryFn: api.platform, refetchInterval: false })
   const seed = specResources(initialSpec)
-  const [kind, setKind] = useState<'image' | 'compose'>(initialSpec?.workload.kind ?? 'image')
+  const [kind, setKind] = useState<'image' | 'compose' | 'host'>(initialSpec?.workload.kind ?? 'image')
+  const [hostCommand, setHostCommand] = useState(initialSpec?.workload.kind === 'host' ? initialSpec.workload.command.join('\n') : '')
+  const [hostDirectory, setHostDirectory] = useState(initialSpec?.workload.kind === 'host' ? initialSpec.workload.workingDirectory : '')
+  const [hostUser, setHostUser] = useState(initialSpec?.workload.kind === 'host' ? initialSpec.workload.user : '')
+  const [hostEnvironment, setHostEnvironment] = useState(initialSpec?.workload.kind === 'host' ? Object.entries(initialSpec.workload.environment ?? {}).map(([key, value]) => `${key}=${value}`).join('\n') : '')
   const [name, setName] = useState(initialSpec?.name ?? '')
   const [imageFields, setImageFields] = useState<ImageFields>(
     initialSpec?.workload.kind === 'image' ? imageFieldsFromWorkload(initialSpec.workload) : emptyImageFields(),
@@ -62,6 +66,7 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
   const [composeContent, setComposeContent] = useState('')
   const [serviceName, setServiceName] = useState(initialSpec?.workload.kind === 'compose' ? (initialSpec.workload.services[0]?.name ?? 'train') : 'train')
   const [priority, setPriority] = useState<JobSpec['priority']>(initialSpec?.priority ?? 'P2')
+  const [purpose, setPurpose] = useState<NonNullable<JobSpec['purpose']>>(initialSpec?.purpose === 'inference' ? 'inference' : 'training')
   const [resourcePoolId, setResourcePoolId] = useState(initialSpec?.resourcePoolId ?? '')
   const [templateName, setTemplateName] = useState('')
   const [loadTemplateId, setLoadTemplateId] = useState('')
@@ -120,12 +125,18 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
   }
 
   const buildSpec = (): JobSpec => ({
-    name, priority: clampPriority(me.data, priority),
-    workload: kind === 'image' ? imageWorkload() : {
+    name, priority: clampPriority(me.data, priority), purpose,
+    workload: kind === 'image' ? imageWorkload() : kind === 'host' ? {
+      kind: 'host',
+      command: hostCommand.split('\n').map((item) => item.trim()).filter(Boolean),
+      workingDirectory: hostDirectory.trim(),
+      user: hostUser.trim(),
+      ...(Object.keys(parseEnvironment(hostEnvironment)).length ? { environment: parseEnvironment(hostEnvironment) } : {}),
+    } : {
       kind: 'compose', composeSourceId,
       services: [{ name: serviceName, class: 'training', resources: resources() }],
     },
-    resources: kind === 'image' ? resources() : emptyResources(),
+    resources: kind === 'compose' ? emptyResources() : resources(),
     ...(resourcePoolId ? { resourcePoolId } : {}),
     stopGraceSeconds,
   })
@@ -136,7 +147,14 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
     const next = specResources(spec)
     setName(spec.name)
     setPriority(clampPriority(me.data, spec.priority))
+    setPurpose(spec.purpose === 'inference' ? 'inference' : 'training')
     setKind(spec.workload.kind)
+    if (spec.workload.kind === 'host') {
+      setHostCommand(spec.workload.command.join('\n'))
+      setHostDirectory(spec.workload.workingDirectory)
+      setHostUser(spec.workload.user)
+      setHostEnvironment(Object.entries(spec.workload.environment ?? {}).map(([key, value]) => `${key}=${value}`).join('\n'))
+    }
     setResourcePoolId(spec.resourcePoolId ?? '')
     setStopGraceSeconds(spec.stopGraceSeconds || 30)
     setGpuKind(next.gpuKind === 'mig' ? 'mig' : 'whole')
@@ -150,7 +168,7 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
     setMemoryGB(Math.max(1, Math.round(next.memoryBytes / 1024 ** 3)))
     if (spec.workload.kind === 'image') {
       setImageFields(imageFieldsFromWorkload(spec.workload))
-    } else {
+    } else if (spec.workload.kind === 'compose') {
       setComposeInput('catalog')
       setComposeSourceId(spec.workload.composeSourceId)
       setServiceName(spec.workload.services[0]?.name ?? 'train')
@@ -239,7 +257,8 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
     setPlan(undefined)
   }
   const composeReady = composeInput === 'catalog' ? composeSourceId : composeInput === 'path' ? composePath.trim() : composeContent.trim()
-  const ready = Boolean(name.trim()) && (gpuKind !== 'mig' || Boolean(migProfile)) && (kind === 'image' ? imageFields.image && memoryGB > 0 : composeReady && serviceName.trim() && memoryGB > 0)
+  const hostReady = hostCommand.trim().startsWith('/') && hostDirectory.trim().startsWith('/') && Boolean(hostUser.trim()) && memoryGB > 0
+  const ready = Boolean(name.trim()) && (gpuKind !== 'mig' || Boolean(migProfile)) && (kind === 'image' ? imageFields.image && memoryGB > 0 : kind === 'host' ? hostReady : composeReady && serviceName.trim() && memoryGB > 0)
   const planCurrent = planKey === fingerprint()
   const allowedNuma = gpuMode === 'manual' ? selectedGPUNuma(topology, selectedGPUs) : new Set<number>()
   const cards = wholeGPUs(topology?.gpus ?? [])
@@ -254,7 +273,7 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
         <header className="dialog-header">
           <div>
             <p className="eyebrow">NEW WORKLOAD</p>
-            <h2 id="new-job-title">创建训练任务</h2>
+            <h2 id="new-job-title">创建任务</h2>
           </div>
           <button className="icon-button" onClick={onClose} aria-label="关闭"><X size={18} /></button>
         </header>
@@ -265,6 +284,7 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
               <div className="mode-switch">
                 <button className={kind === 'image' ? 'active' : ''} onClick={() => { setKind('image'); setPlan(undefined) }}>Image</button>
                 <button className={kind === 'compose' ? 'active' : ''} onClick={() => { setKind('compose'); setPlan(undefined) }}>Compose</button>
+                <button className={kind === 'host' ? 'active' : ''} onClick={() => { setKind('host'); setPlan(undefined) }}>主机</button>
               </div>
               <div className="field-grid two">
                 <label>任务名称<input value={name} onChange={(event) => setName(event.target.value)} placeholder="experiment-a800-01" /></label>
@@ -273,6 +293,11 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
                   {canUseP0(me.data) && <option>P0</option>}
                 </select></label>
               </div>
+              <label>用途<select value={purpose} onChange={(event) => setPurpose(event.target.value as NonNullable<JobSpec['purpose']>)}>
+                <option value="training">训练</option>
+                <option value="inference">推理</option>
+              </select></label>
+              <small className="field-hint">训练不会被其他任务停掉。推理占用显卡时，更高优先级的排队任务可以停掉它并释放显卡。</small>
               <label>停止宽限（秒）<input type="number" min={1} value={stopGraceSeconds} onChange={(event) => { setStopGraceSeconds(Number(event.target.value)); setPlan(undefined) }} /></label>
               <label>资源池<select value={resourcePoolId} onChange={(event) => { setResourcePoolId(event.target.value); setPlan(undefined) }}>
                 <option value="">不限制（全机可分配资源）</option>
@@ -319,7 +344,18 @@ export function NewJobDialog({ topology, freeCPUIds, freeGPUUUIDs, cpuPercentByI
                 </button>
               )}
               {hasPerm(me.data, 'templates.write') && (saveTemplate.error || overwriteTemplate.error) && <div className="plan-conflict">{String((saveTemplate.error ?? overwriteTemplate.error)?.message)}</div>}
-              {kind === 'image' ? (
+              {kind === 'host' ? (
+                <>
+                  <label>命令<textarea value={hostCommand} onChange={(event) => setHostCommand(event.target.value)} rows={4} placeholder={'/usr/bin/python3\ntrain.py'} /></label>
+                  <div className="field-grid two">
+                    <label>工作目录<input value={hostDirectory} onChange={(event) => setHostDirectory(event.target.value)} placeholder="/data/train" /></label>
+                    <label>主机用户<input value={hostUser} onChange={(event) => setHostUser(event.target.value)} placeholder="linux 用户名" /></label>
+                  </div>
+                  <label>环境变量<textarea value={hostEnvironment} onChange={(event) => setHostEnvironment(event.target.value)} rows={3} placeholder={'KEY=value'} /></label>
+                  <label>内存限制（GB）<input type="number" min={1} value={memoryGB} onChange={(event) => setMemoryGB(Number(event.target.value))} /></label>
+                  <small className="field-hint">命令第一行必须是可执行文件的绝对路径。进程直接在宿主机运行，并绑定下面分配的 CPU 和 GPU。</small>
+                </>
+              ) : kind === 'image' ? (
                 <JobImageFields
                   images={images.data ?? []}
                   value={imageFields}

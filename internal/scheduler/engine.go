@@ -175,6 +175,82 @@ func isWholeCard(gpu domain.GPU) bool {
 	return !gpu.MigEnabled && gpu.ParentUUID == ""
 }
 
+// EligibleFreeGPUs 返回这个请求现在用得上的空闲 GPU。
+func EligibleFreeGPUs(gpus []domain.GPU, available []string, request domain.ResourceRequest) []string {
+	if request.GPUCount <= 0 {
+		return nil
+	}
+	free := stringSet(available)
+	if request.EffectiveGPUKind() == domain.GPUKindMIG {
+		return eligibleMIG(gpus, free, request)
+	}
+	return eligibleWhole(gpus, free, request)
+}
+
+func eligibleMIG(gpus []domain.GPU, free map[string]struct{}, request domain.ResourceRequest) []string {
+	if !mig.KnownProfile(request.MigProfile) {
+		return nil
+	}
+	if request.GPUMode == domain.GPUManual {
+		if len(request.GPUUUIDs) != 1 {
+			return nil
+		}
+		for _, gpu := range gpus {
+			if gpu.UUID != request.GPUUUIDs[0] || gpu.ParentUUID == "" || gpu.Profile != request.MigProfile || !gpu.Healthy {
+				continue
+			}
+			if _, ok := free[gpu.UUID]; ok {
+				return []string{gpu.UUID}
+			}
+		}
+		return nil
+	}
+	ids := make([]string, 0)
+	for _, gpu := range gpus {
+		if gpu.ParentUUID == "" || gpu.Profile != request.MigProfile || !gpu.Healthy {
+			continue
+		}
+		if _, ok := free[gpu.UUID]; ok {
+			ids = append(ids, gpu.UUID)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func eligibleWhole(gpus []domain.GPU, free map[string]struct{}, request domain.ResourceRequest) []string {
+	byUUID := make(map[string]domain.GPU, len(gpus))
+	for _, gpu := range gpus {
+		if isWholeCard(gpu) {
+			byUUID[gpu.UUID] = gpu
+		}
+	}
+	if request.GPUMode == domain.GPUManual {
+		ids := make([]string, 0, len(request.GPUUUIDs))
+		for _, uuid := range request.GPUUUIDs {
+			gpu, ok := byUUID[uuid]
+			if !ok || !gpu.Healthy {
+				continue
+			}
+			if _, freeOK := free[uuid]; freeOK {
+				ids = append(ids, uuid)
+			}
+		}
+		return ids
+	}
+	ids := make([]string, 0)
+	for _, gpu := range gpus {
+		if !isWholeCard(gpu) || !gpu.Healthy {
+			continue
+		}
+		if _, ok := free[gpu.UUID]; ok {
+			ids = append(ids, gpu.UUID)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 func ValidateResourceRequest(request domain.ResourceRequest) error {
 	kind := request.EffectiveGPUKind()
 	if request.GPUKind != "" && request.GPUKind != domain.GPUKindWhole && request.GPUKind != domain.GPUKindMIG {

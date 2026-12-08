@@ -32,6 +32,17 @@ type RuntimeRef struct {
 	Kind         string            `json:"kind"`
 	Project      string            `json:"project,omitempty"`
 	ContainerIDs map[string]string `json:"containerIds"`
+	PID          int               `json:"pid,omitempty"`
+	LogPath      string            `json:"logPath,omitempty"`
+}
+
+type HostStartRequest struct {
+	AttemptID        string
+	Command          []string
+	WorkingDirectory string
+	Environment      map[string]string
+	User             string
+	Plan             ServicePlan
 }
 
 type ComposeSource struct {

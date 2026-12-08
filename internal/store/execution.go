@@ -70,6 +70,7 @@ func (s *Store) LatestAttempt(ctx context.Context, jobID string) (domain.JobAtte
 			return domain.JobAttempt{}, err
 		}
 		attempt.Kind, attempt.Project, attempt.ContainerIDs = runtime.Kind, runtime.Project, runtime.ContainerIDs
+		attempt.PID, attempt.LogPath = runtime.PID, runtime.LogPath
 	}
 	attempt.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
 	if finishedAt.Valid {
@@ -80,5 +81,5 @@ func (s *Store) LatestAttempt(ctx context.Context, jobID string) (domain.JobAtte
 }
 
 func RuntimeFromAttempt(attempt domain.JobAttempt) executor.RuntimeRef {
-	return executor.RuntimeRef{Kind: attempt.Kind, Project: attempt.Project, ContainerIDs: attempt.ContainerIDs}
+	return executor.RuntimeRef{Kind: attempt.Kind, Project: attempt.Project, ContainerIDs: attempt.ContainerIDs, PID: attempt.PID, LogPath: attempt.LogPath}
 }

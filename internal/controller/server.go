@@ -66,6 +66,8 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/v1/metrics/host", s.protected(http.HandlerFunc(s.getHostMetrics), false))
 	s.mux.Handle("GET /api/v1/images", s.protected(http.HandlerFunc(s.getImages), false))
 	s.mux.Handle("GET /api/v1/platform", s.protected(http.HandlerFunc(s.getPlatform), false))
+	s.mux.Handle("GET /api/v1/host-processes", s.protected(s.requirePerm(domain.PermHostView, s.listHostProcesses), false))
+	s.mux.Handle("POST /api/v1/host-processes/{pid}/stop", s.protected(s.requirePerm(domain.PermHostControl, s.stopHostProcess), true))
 	s.mux.Handle("GET /api/v1/unmanaged-containers", s.protected(s.requirePerm(domain.PermHostView, s.getUnmanaged), false))
 	s.mux.Handle("PATCH /api/v1/unmanaged-containers/{id}", s.protected(s.requirePerm(domain.PermHostControl, s.patchHostContainer), true))
 	s.mux.Handle("POST /api/v1/unmanaged-containers/{id}/stop", s.protected(s.requirePerm(domain.PermHostControl, s.stopHostContainer), true))

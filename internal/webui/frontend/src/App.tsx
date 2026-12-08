@@ -27,14 +27,14 @@ import { JobDetail } from './JobDetail'
 import { NewJobDialog } from './JobDialog'
 import { AccountMenu } from './AccountMenu'
 import { AssistantDrawer } from './Assistant'
-import { cpuPercentOf, threadTone } from './numa'
-import { hostMemoryBytes, hasAnyAdmin, hasPerm, type GPU, type Job, type JobAction, type JobSpec, type LogicalCPU, type NUMANode, type Topology } from './types'
+import { containersOnCPU, containersOnGPU, cpuPercentOf, occupantText, processOccupantText, processesOnCPU, processesOnGPU, threadTone } from './numa'
+import { hostMemoryBytes, hasAnyAdmin, hasPerm, type GPU, type HostContainer, type HostProcess, type Job, type JobAction, type JobSpec, type LogicalCPU, type NUMANode, type Topology } from './types'
 
 type Section = 'overview' | 'jobs' | 'host' | 'queue' | 'templates' | 'admin'
 
 const navItems: Array<{ id: Section; label: string; icon: typeof LayoutGrid }> = [
   { id: 'overview', label: '资源总览', icon: LayoutGrid },
-  { id: 'jobs', label: '训练任务', icon: TerminalSquare },
+  { id: 'jobs', label: '任务', icon: TerminalSquare },
   { id: 'host', label: '容器列表', icon: Container },
   { id: 'queue', label: '调度队列', icon: ListOrdered },
   { id: 'templates', label: '任务模板', icon: Boxes },
@@ -48,7 +48,7 @@ function formatBytes(value = 0): string {
 
 function statusLabel(status: string): string {
   const labels: Record<string, string> = {
-    RUNNING: '运行中', PAUSED: '已暂停', FREEZING: '冻结中', FROZEN: '已冻结', QUEUED: '排队中', RESERVED: '已预约', FAILED: '失败',
+    RUNNING: '运行中', PAUSED: '已暂停', QUEUED: '排队中', RESERVED: '已预约', FAILED: '失败',
     SUCCEEDED: '已完成', CREATING: '创建中', STARTING: '启动中', STOPPING: '停止中',
     CANCELED: '已取消', DRIFTED: '漂移', ORPHANED: '孤儿', DEGRADED: '降级',
   }
@@ -71,6 +71,8 @@ export function App() {
   const topology = useQuery({ queryKey: ['topology'], queryFn: api.topology, enabled: authenticated, staleTime: 10_000, refetchInterval: 15_000, retry: false })
   const availability = useQuery({ queryKey: ['availability'], queryFn: api.availability, enabled: authenticated })
   const hostMetrics = useQuery({ queryKey: ['host-metrics'], queryFn: api.hostMetrics, enabled: authenticated, refetchInterval: 5000, retry: false })
+  const hostContainers = useQuery({ queryKey: ['host-containers'], queryFn: api.hostContainers, enabled: authenticated, refetchInterval: 5000, retry: false })
+  const hostProcesses = useQuery({ queryKey: ['host-processes'], queryFn: api.hostProcesses, enabled: authenticated, refetchInterval: 5000, retry: false })
   const jobs = useQuery({ queryKey: ['jobs'], queryFn: api.jobs, enabled: authenticated })
   const notifications = useQuery({ queryKey: ['notifications'], queryFn: api.notifications, enabled: authenticated })
   const templates = useQuery({ queryKey: ['templates'], queryFn: api.templates, enabled: authenticated && section === 'templates' })
@@ -83,6 +85,8 @@ export function App() {
       void queryClient.invalidateQueries({ queryKey: ['jobs'] })
       void queryClient.invalidateQueries({ queryKey: ['availability'] })
       void queryClient.invalidateQueries({ queryKey: ['notifications'] })
+      void queryClient.invalidateQueries({ queryKey: ['host-containers'] })
+      void queryClient.invalidateQueries({ queryKey: ['host-processes'] })
     }
     source.addEventListener('job', refresh)
     source.addEventListener('metrics', () => {
@@ -133,7 +137,7 @@ export function App() {
   if (me.isLoading) return <BootScreen />
   if (!me.data) return <LoginScreen />
 
-  const occupying = (jobs.data ?? []).filter((job) => job.state === 'RUNNING' || job.state === 'PAUSED' || job.state === 'FREEZING')
+  const occupying = (jobs.data ?? []).filter((job) => job.state === 'RUNNING' || job.state === 'PAUSED')
   const queued = (jobs.data ?? []).filter((job) => job.state === 'QUEUED')
   const unreadCount = (notifications.data ?? []).filter((item) => !item.readAt).length
   const isOffline = health.data?.agent === 'offline'
@@ -228,6 +232,8 @@ export function App() {
             freeCPUIds={new Set(availability.data?.cpuIds ?? [])}
             freeGPUUUIDs={new Set(availability.data?.gpuUuids ?? [])}
             cpuPercentById={hostMetrics.data?.cpuPercentById}
+            containers={hostContainers.data}
+            processes={hostProcesses.data}
             jobs={jobs.data ?? []}
             runningCount={occupying.length}
             queueCount={queued.length}
@@ -362,10 +368,6 @@ function canPauseJob(state: string): boolean {
   return state === 'RUNNING' || state === 'DEGRADED' || state === 'DRIFTED'
 }
 
-function canFreezeJob(state: string): boolean {
-  return state === 'RUNNING' || state === 'DEGRADED' || state === 'DRIFTED' || state === 'PAUSED' || state === 'FREEZING'
-}
-
 function canRetryJob(state: string): boolean {
   return state === 'FAILED' || state === 'CANCELED' || state === 'ORPHANED'
 }
@@ -375,8 +377,7 @@ function JobOps({ job, canWrite, onAction }: { job: Job; canWrite: boolean; onAc
   return (
     <span className="job-ops" onClick={(event) => event.stopPropagation()}>
       {canPauseJob(job.state) && <button className="job-op" type="button" onClick={() => onAction(job.id, 'pause')}>暂停</button>}
-      {canFreezeJob(job.state) && <button className="job-op" type="button" onClick={() => onAction(job.id, 'freeze')}>冻结</button>}
-      {(job.state === 'PAUSED' || job.state === 'FROZEN') && <button className="job-op" type="button" onClick={() => onAction(job.id, 'resume')}>继续</button>}
+      {job.state === 'PAUSED' && <button className="job-op" type="button" onClick={() => onAction(job.id, 'resume')}>继续</button>}
       <button className="job-op" type="button" onClick={() => onAction(job.id, 'stop')}>停止</button>
       {canRetryJob(job.state) && <button className="job-op" type="button" onClick={() => onAction(job.id, 'retry')}>重试</button>}
     </span>
@@ -388,6 +389,8 @@ function Overview({
   freeCPUIds,
   freeGPUUUIDs,
   cpuPercentById,
+  containers,
+  processes,
   jobs,
   runningCount,
   queueCount,
@@ -400,6 +403,8 @@ function Overview({
   freeCPUIds: Set<number>
   freeGPUUUIDs: Set<string>
   cpuPercentById?: Record<string, number>
+  containers?: HostContainer[]
+  processes?: HostProcess[]
   jobs: Job[]
   runningCount: number
   queueCount: number
@@ -451,6 +456,8 @@ function Overview({
               freeCPUIds={freeCPUIds}
               freeGPUUUIDs={freeGPUUUIDs}
               cpuPercentById={cpuPercentById}
+              containers={containers}
+              processes={processes}
             />
           ))}
           {!topology?.numaNodes.length && <EmptyTopology />}
@@ -466,7 +473,7 @@ function Overview({
 
       <section className="jobs-panel">
         <div className="section-heading compact">
-          <div><p className="eyebrow">WORKLOADS</p><h2>当前训练任务</h2></div>
+          <div><p className="eyebrow">WORKLOADS</p><h2>当前任务</h2></div>
           <button className="text-button" onClick={onShowAll}>查看全部 <ChevronRight size={15} /></button>
         </div>
         <div className="job-table">
@@ -481,7 +488,7 @@ function Overview({
   )
 }
 
-function NumaCard({ node, cpus, gpus, instances, freeCPUIds, freeGPUUUIDs, cpuPercentById }: {
+function NumaCard({ node, cpus, gpus, instances, freeCPUIds, freeGPUUUIDs, cpuPercentById, containers, processes }: {
   node: NUMANode
   cpus: LogicalCPU[]
   gpus: GPU[]
@@ -489,6 +496,8 @@ function NumaCard({ node, cpus, gpus, instances, freeCPUIds, freeGPUUUIDs, cpuPe
   freeCPUIds: Set<number>
   freeGPUUUIDs: Set<string>
   cpuPercentById?: Record<string, number>
+  containers?: HostContainer[]
+  processes?: HostProcess[]
 }) {
   const cores = useMemo(() => {
     const map = new Map<number, LogicalCPU[]>()
@@ -503,18 +512,28 @@ function NumaCard({ node, cpus, gpus, instances, freeCPUIds, freeGPUUUIDs, cpuPe
         <span className="node-health">HEALTHY</span>
       </header>
       <div className="gpu-lane">
-        {gpus.map((gpu) => <GpuCard key={gpu.uuid} gpu={gpu} instances={instances.filter((item) => item.parentUuid === gpu.uuid)} freeGPUUUIDs={freeGPUUUIDs} />)}
+        {gpus.map((gpu) => <GpuCard key={gpu.uuid} gpu={gpu} instances={instances.filter((item) => item.parentUuid === gpu.uuid)} freeGPUUUIDs={freeGPUUUIDs} containers={containers} processes={processes} />)}
       </div>
       <div className="cpu-section">
         <div className="cpu-section-title"><span>PHYSICAL CORE / SMT</span><span>{cores.length}C · {cpus.length}T</span></div>
         <div className="core-grid">
           {cores.map(([coreId, threads]) => (
-            <div className="core-pair" key={coreId} title={`Core ${coreId} · CPU ${threads.map((cpu) => cpu.id).join(', ')}`}>
+            <div className="core-pair" key={coreId}>
               <small>{coreId}</small>
               {threads.sort((a, b) => a.id - b.id).map((thread) => {
-                const percent = cpuPercentOf(cpuPercentById, thread.id)
+                const percent = Math.max(0, Math.min(100, cpuPercentOf(cpuPercentById, thread.id)))
                 const tone = threadTone(thread.allocatable, freeCPUIds.has(thread.id), percent)
-                return <i key={thread.id} className={tone} title={`CPU ${thread.id} · ${percent.toFixed(0)}%`} />
+                const holders = containers ? containersOnCPU(containers, thread.id) : undefined
+                const processHolders = processes ? processesOnCPU(processes, thread.id) : []
+                const notes: string[] = []
+                if (holders && (holders.length > 0 || processHolders.length === 0)) notes.push(occupantText(holders))
+                if (processHolders.length > 0) notes.push(processOccupantText(processHolders))
+                return (
+                  <span key={thread.id} className={`cpu-meter ${tone}`} title={`CPU ${thread.id} · ${percent.toFixed(0)}%${notes.length ? ` · ${notes.join('；')}` : ''}`}>
+                    <i style={{ height: `${percent}%` }} />
+                    <b>{percent.toFixed(0)}%</b>
+                  </span>
+                )
               })}
             </div>
           ))}
@@ -524,22 +543,34 @@ function NumaCard({ node, cpus, gpus, instances, freeCPUIds, freeGPUUUIDs, cpuPe
   )
 }
 
-function GpuCard({ gpu, instances, freeGPUUUIDs }: { gpu: GPU; instances: GPU[]; freeGPUUUIDs: Set<string> }) {
+function GpuCard({ gpu, instances, freeGPUUUIDs, containers, processes }: { gpu: GPU; instances: GPU[]; freeGPUUUIDs: Set<string>; containers?: HostContainer[]; processes?: HostProcess[] }) {
   const memoryPercent = gpu.memoryBytes ? ((gpu.memoryUsedBytes ?? 0) / gpu.memoryBytes) * 100 : 0
   const free = !gpu.migEnabled && freeGPUUUIDs.has(gpu.uuid)
+  const holders = containers ? uniqueHolders([gpu, ...instances].flatMap((item) => containersOnGPU(containers, item.uuid))) : undefined
+  const processHolders = processes ? uniqueProcesses([gpu, ...instances].flatMap((item) => processesOnGPU(processes, item.uuid))) : []
+  const notes: string[] = []
+  if (holders && (holders.length > 0 || processHolders.length === 0)) notes.push(occupantText(holders))
+  if (processHolders.length > 0) notes.push(processOccupantText(processHolders))
   return (
-    <div className={free ? 'gpu-card free' : 'gpu-card allocated'}>
+    <div className={free ? 'gpu-card free' : 'gpu-card allocated'} title={`GPU ${gpu.index}${notes.length ? ` · ${notes.join('；')}` : ''}`}>
       <div className="gpu-card-top"><strong>GPU {gpu.index}</strong><span>{gpu.migEnabled ? 'MIG' : free ? 'FREE' : 'ALLOCATED'}</span></div>
       <p>{gpu.name}</p>
       {gpu.migEnabled && instances.length === 0 && <p className="muted">MIG 已开，尚无实例</p>}
       {instances.length > 0 && (
         <ul className="mig-instances">
-          {instances.map((item) => (
-            <li key={item.uuid} className={freeGPUUUIDs.has(item.uuid) ? 'free' : 'allocated'}>
-              <span>GPU {item.index} · {item.profile || item.uuid.slice(0, 8)}</span>
-              <span>{freeGPUUUIDs.has(item.uuid) ? 'FREE' : 'BUSY'}</span>
-            </li>
-          ))}
+          {instances.map((item) => {
+            const busy = containers ? containersOnGPU(containers, item.uuid) : undefined
+            const processBusy = processes ? processesOnGPU(processes, item.uuid) : []
+            const itemNotes: string[] = []
+            if (busy && (busy.length > 0 || processBusy.length === 0)) itemNotes.push(occupantText(busy))
+            if (processBusy.length > 0) itemNotes.push(processOccupantText(processBusy))
+            return (
+              <li key={item.uuid} className={freeGPUUUIDs.has(item.uuid) ? 'free' : 'allocated'} title={`GPU ${item.index}${itemNotes.length ? ` · ${itemNotes.join('；')}` : ''}`}>
+                <span>GPU {item.index} · {item.profile || item.uuid.slice(0, 8)}</span>
+                <span>{freeGPUUUIDs.has(item.uuid) ? 'FREE' : 'BUSY'}</span>
+              </li>
+            )
+          })}
         </ul>
       )}
       <div className="gpu-metric"><span>VRAM</span><b>{formatBytes(gpu.memoryUsedBytes)} / {formatBytes(gpu.memoryBytes)}</b></div>
@@ -547,6 +578,24 @@ function GpuCard({ gpu, instances, freeGPUUUIDs }: { gpu: GPU; instances: GPU[];
       <div className="gpu-foot"><span>{gpu.utilization ?? 0}% UTIL</span><span>{gpu.temperatureCelsius ?? '—'}°C</span></div>
     </div>
   )
+}
+
+function uniqueProcesses(processes: HostProcess[]): HostProcess[] {
+  const seen = new Set<number>()
+  return processes.filter((item) => {
+    if (seen.has(item.pid)) return false
+    seen.add(item.pid)
+    return true
+  })
+}
+
+function uniqueHolders(containers: HostContainer[]): HostContainer[] {
+  const seen = new Set<string>()
+  return containers.filter((item) => {
+    if (seen.has(item.containerId)) return false
+    seen.add(item.containerId)
+    return true
+  })
 }
 
 function JobRow({ job, canWrite, onOpen, onAction }: {
@@ -559,7 +608,7 @@ function JobRow({ job, canWrite, onOpen, onAction }: {
     <div className="job-row" style={{ cursor: 'pointer' }} onClick={() => onOpen(job.id)}>
       <span className="job-name"><i />{job.name}</span>
       <span><b className={`status-pill status-${job.state.toLowerCase()}`}>{statusLabel(job.state)}</b></span>
-      <span className="priority">{job.priority}</span>
+      <span className="priority">{job.priority} · {job.spec?.purpose === 'inference' ? '推理' : '训练'}</span>
       <span className="muted">{new Date(job.updatedAt).toLocaleString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</span>
       <JobOps job={job} canWrite={canWrite} onAction={onAction} />
     </div>
@@ -616,7 +665,7 @@ function SectionContent({
   return (
     <section className="workload-page overview-enter">
       <div className="section-heading">
-        <div><p className="eyebrow">{section === 'queue' ? 'SCHEDULER QUEUE' : 'WORKLOAD REGISTRY'}</p><h2>{section === 'queue' ? '等待调度' : '全部训练任务'}</h2></div>
+        <div><p className="eyebrow">{section === 'queue' ? 'SCHEDULER QUEUE' : 'WORKLOAD REGISTRY'}</p><h2>{section === 'queue' ? '等待调度' : '全部任务'}</h2></div>
         <span className="module-count">{visible.length} 项</span>
       </div>
       <div className="full-job-table">
@@ -625,7 +674,7 @@ function SectionContent({
           <div className="full-job-row" key={job.id} style={{ cursor: 'pointer' }} onClick={() => onOpenJob(job.id)}>
             <span className="job-name"><i />{job.name}<small>{job.id.slice(0, 8)}</small></span>
             <span><b className={`status-pill status-${job.state.toLowerCase()}`}>{statusLabel(job.state)}</b></span>
-            <span className="priority">{job.priority}</span>
+            <span className="priority">{job.priority} · {job.spec?.purpose === 'inference' ? '推理' : '训练'}</span>
             <span className="muted">{new Date(job.createdAt).toLocaleString('zh-CN')}</span>
             <JobOps job={job} canWrite={canWrite} onAction={onAction} />
           </div>

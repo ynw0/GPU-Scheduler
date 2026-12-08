@@ -101,14 +101,32 @@ func (s *Server) execute(ctx context.Context, reservation scheduler.ReservationR
 		s.failExecution(ctx, job.ID, attemptID, err)
 		return
 	}
+	owner, ownerErr := s.store.GetUser(ctx, job.OwnerID)
+	if ownerErr != nil {
+		s.failExecution(ctx, job.ID, attemptID, ownerErr)
+		return
+	}
+	containerName, nameErr := workloadRuntimeName(owner.Username, job.Name)
+	if nameErr != nil {
+		s.failExecution(ctx, job.ID, attemptID, nameErr)
+		return
+	}
 	var runtime executor.RuntimeRef
-	if job.Spec.Workload.Kind == domain.WorkloadImage {
+	switch job.Spec.Workload.Kind {
+	case domain.WorkloadImage:
 		plan := reservation.ServicePlans["main"]
 		runtime, err = s.agent.CreateImage(ctx, executor.ImageCreateRequest{
-			JobID: job.ID, AttemptID: attemptID, Name: "gs-" + job.ID[:12], Workload: job.Spec.Workload.AsImage(),
+			JobID: job.ID, AttemptID: attemptID, Name: containerName, Workload: job.Spec.Workload.AsImage(),
 			Plan: toServicePlan("main", plan, job.Spec.Resources, true), StopTimeout: job.Spec.StopGraceSeconds,
 		})
-	} else {
+	case domain.WorkloadHost:
+		plan := reservation.ServicePlans["main"]
+		runtime, err = s.agent.StartHost(ctx, executor.HostStartRequest{
+			AttemptID: attemptID, Command: job.Spec.Workload.Command, WorkingDirectory: job.Spec.Workload.WorkingDirectory,
+			Environment: job.Spec.Workload.Environment, User: job.Spec.Workload.User,
+			Plan: toServicePlan("main", plan, job.Spec.Resources, true),
+		})
+	default:
 		source, sourceErr := s.store.GetComposeSource(ctx, job.Spec.Workload.ComposeSourceID)
 		if sourceErr != nil {
 			s.failExecution(ctx, job.ID, attemptID, sourceErr)
@@ -119,7 +137,7 @@ func (s *Server) execute(ctx context.Context, reservation scheduler.ReservationR
 			plans[service.Name] = toServicePlan(service.Name, reservation.ServicePlans[service.Name], service.Resources, strings.EqualFold(service.Class, "training"))
 		}
 		runtime, _, err = s.agent.CreateCompose(ctx, executor.ComposeCreateRequest{
-			JobID: job.ID, AttemptID: attemptID, ProjectName: "gs-" + job.ID[:12], Source: source, Plans: plans,
+			JobID: job.ID, AttemptID: attemptID, ProjectName: containerName, Source: source, Plans: plans,
 		})
 	}
 	if err != nil {
@@ -127,20 +145,29 @@ func (s *Server) execute(ctx context.Context, reservation scheduler.ReservationR
 		return
 	}
 	if err := s.store.StartAttempt(ctx, attemptID, runtime); err != nil {
+		s.stopStartedHost(ctx, runtime)
 		s.failExecution(ctx, job.ID, attemptID, err)
 		return
 	}
 	if err := s.store.ActivateAllocations(ctx, job.ID); err != nil {
+		s.stopStartedHost(ctx, runtime)
 		s.failExecution(ctx, job.ID, attemptID, err)
 		return
 	}
 	if err := s.store.TransitionJob(ctx, job.ID, domain.JobRunning); err != nil {
+		s.stopStartedHost(ctx, runtime)
 		s.failExecution(ctx, job.ID, attemptID, err)
 		return
 	}
 	_ = s.store.SetJobLastError(ctx, job.ID, "")
 	_, _ = s.notifier.Publish(ctx, job.OwnerID, "info", "任务已启动", job.Name+" 已进入运行状态。")
 	s.events.Publish("job", job.ID)
+}
+
+func (s *Server) stopStartedHost(ctx context.Context, runtime executor.RuntimeRef) {
+	if runtime.Kind == "host" && runtime.PID > 0 {
+		_ = s.agent.StopHostJob(ctx, runtime.PID, 1)
+	}
 }
 
 func (s *Server) failExecution(ctx context.Context, jobID, attemptID string, err error) {
@@ -270,6 +297,11 @@ func (s *Server) liveTopology(ctx context.Context) (domain.Topology, error) {
 }
 
 func (s *Server) currentAvailability(ctx context.Context) (domain.Topology, domain.Availability, error) {
+	return s.availabilityExcluding(ctx, nil)
+}
+
+// availabilityExcluding 计算可分配资源。skipJobIDs 里的任务视为已经释放。
+func (s *Server) availabilityExcluding(ctx context.Context, skipJobIDs map[string]struct{}) (domain.Topology, domain.Availability, error) {
 	topology, err := s.liveTopology(ctx)
 	if err != nil {
 		return domain.Topology{}, domain.Availability{}, err
@@ -277,6 +309,16 @@ func (s *Server) currentAvailability(ctx context.Context) (domain.Topology, doma
 	allocations, err := s.store.ListActiveAllocations(ctx)
 	if err != nil {
 		return domain.Topology{}, domain.Availability{}, err
+	}
+	if len(skipJobIDs) > 0 {
+		kept := make([]domain.Allocation, 0, len(allocations))
+		for _, item := range allocations {
+			if _, omit := skipJobIDs[item.JobID]; omit {
+				continue
+			}
+			kept = append(kept, item)
+		}
+		allocations = kept
 	}
 	claims, err := s.agent.Claims(ctx)
 	if err != nil {
@@ -299,8 +341,15 @@ func (s *Server) currentAvailability(ctx context.Context) (domain.Topology, doma
 		}
 		blockedGPU = append(blockedGPU, claim.TrainingGPUUUIDs...)
 	}
-	if hostGPUs, err := s.agent.HostGPUProcesses(ctx); err == nil {
-		blockedGPU = append(blockedGPU, hostGPUs...)
+	if processes, err := s.agent.HostProcesses(ctx); err == nil {
+		for _, process := range processes {
+			for _, gpu := range process.GPUs {
+				blockedGPU = append(blockedGPU, gpu.UUID)
+			}
+			if !process.CPUUnbounded {
+				blockedCPU = append(blockedCPU, process.CPUIds...)
+			}
+		}
 	}
 	return topology, scheduler.BuildAvailability(topology, allocations, blockedCPU, blockedGPU), nil
 }
@@ -311,6 +360,9 @@ func validateJobSpec(spec domain.JobSpec, identity auth.Identity) error {
 	}
 	if spec.Priority == domain.PriorityEmergency && !identity.Has(domain.PermJobsPriorityP0) {
 		return errors.New("当前角色不能使用 P0")
+	}
+	if spec.Purpose != domain.PurposeTraining && spec.Purpose != domain.PurposeInference {
+		return errors.New("用途只能是训练或推理")
 	}
 	if spec.Workload.Kind == domain.WorkloadCompose {
 		if spec.Workload.ComposeSourceID == "" {
@@ -325,6 +377,18 @@ func validateJobSpec(spec domain.JobSpec, identity auth.Identity) error {
 			}
 		}
 		return nil
+	}
+	if spec.Workload.Kind == domain.WorkloadHost {
+		if len(spec.Workload.Command) == 0 {
+			return errors.New("主机进程必须填写命令")
+		}
+		if spec.Workload.WorkingDirectory == "" {
+			return errors.New("主机进程必须填写工作目录")
+		}
+		if strings.TrimSpace(spec.Workload.User) == "" {
+			return errors.New("主机进程必须填写主机用户")
+		}
+		return scheduler.ValidateResourceRequest(spec.Resources)
 	}
 	if spec.Workload.Kind != domain.WorkloadImage {
 		return errors.New("不支持的任务类型")
@@ -360,6 +424,9 @@ func normalizeJobSpec(spec *domain.JobSpec) {
 	if spec.Priority == "" {
 		spec.Priority = domain.PriorityNormal
 	}
+	if spec.Purpose == "" {
+		spec.Purpose = domain.PurposeTraining
+	}
 	if spec.StopGraceSeconds == 0 {
 		spec.StopGraceSeconds = 30
 	}
@@ -379,6 +446,45 @@ func normalizeResources(request *domain.ResourceRequest) {
 	if request.GPUKind == domain.GPUKindMIG {
 		request.GPUCount = 1
 	}
+}
+
+// workloadRuntimeName 用用户名和任务名生成容器名。Compose 项目名只接受小写字母、数字和连字符。
+func workloadRuntimeName(username, jobName string) (string, error) {
+	user := dockerToken(username)
+	task := dockerToken(jobName)
+	if user == "" || task == "" {
+		return "", errors.New("容器名需要用户名和任务名都包含字母或数字")
+	}
+	name := user + "-" + task
+	if len(name) <= 120 {
+		return name, nil
+	}
+	room := 120 - len(user) - 1
+	if room < 1 {
+		return "", errors.New("用户名过长，无法生成容器名")
+	}
+	task = strings.TrimRight(task[:room], "-")
+	if task == "" {
+		return "", errors.New("任务名过短，无法生成容器名")
+	}
+	return user + "-" + task, nil
+}
+
+func dockerToken(value string) string {
+	var builder strings.Builder
+	dash := false
+	for _, char := range strings.ToLower(strings.TrimSpace(value)) {
+		if (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') {
+			builder.WriteRune(char)
+			dash = false
+			continue
+		}
+		if !dash && builder.Len() > 0 {
+			builder.WriteByte('-')
+			dash = true
+		}
+	}
+	return strings.Trim(builder.String(), "-")
 }
 
 func toServicePlan(name string, plan domain.JobPlan, request domain.ResourceRequest, training bool) executor.ServicePlan {

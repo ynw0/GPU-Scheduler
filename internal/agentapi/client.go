@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,6 +95,71 @@ func (c *Client) HostGPUProcesses(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return result, nil
+}
+
+func (c *Client) HostProcesses(ctx context.Context) ([]domain.HostProcess, error) {
+	var result []domain.HostProcess
+	if err := c.getJSON(ctx, "/internal/v1/host-processes", &result); err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return []domain.HostProcess{}, nil
+	}
+	return result, nil
+}
+
+func (c *Client) StopHostProcess(ctx context.Context, pid int) error {
+	return c.postJSON(ctx, c.longClient, "/internal/v1/host-processes/stop", map[string]any{"pid": pid}, nil)
+}
+
+func (c *Client) StartHost(ctx context.Context, request executor.HostStartRequest) (executor.RuntimeRef, error) {
+	var result executor.RuntimeRef
+	if err := c.postJSON(ctx, c.longClient, "/internal/v1/host-jobs/start", request, &result); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func (c *Client) StopHostJob(ctx context.Context, pid, timeoutSeconds int) error {
+	return c.postJSON(ctx, c.longClient, "/internal/v1/host-jobs/stop", map[string]any{"pid": pid, "timeoutSeconds": timeoutSeconds}, nil)
+}
+
+func (c *Client) PauseHostJob(ctx context.Context, pid int) error {
+	return c.postJSON(ctx, c.httpClient, "/internal/v1/host-jobs/pause", map[string]any{"pid": pid}, nil)
+}
+
+func (c *Client) ResumeHostJob(ctx context.Context, pid int) error {
+	return c.postJSON(ctx, c.httpClient, "/internal/v1/host-jobs/resume", map[string]any{"pid": pid}, nil)
+}
+
+func (c *Client) HostJobStatus(ctx context.Context, pid int) (hostjobStatus, error) {
+	var result hostjobStatus
+	if err := c.getJSON(ctx, "/internal/v1/host-jobs/status?pid="+strconv.Itoa(pid), &result); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func (c *Client) HostLogs(ctx context.Context, pid int) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://agent/internal/v1/host-jobs/logs?pid="+strconv.Itoa(pid), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.longClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		return nil, fmt.Errorf("agent returned %s", resp.Status)
+	}
+	return resp.Body, nil
+}
+
+type hostjobStatus struct {
+	Alive    bool `json:"alive"`
+	Exited   bool `json:"exited"`
+	ExitCode int  `json:"exitCode"`
 }
 
 func (c *Client) CreateImage(ctx context.Context, request executor.ImageCreateRequest) (executor.RuntimeRef, error) {
